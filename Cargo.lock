@@ -3473,6 +3473,7 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard-legacy",
  "zakura-sensei",
+ "zakura-simd",
  "zcash_spec",
  "zeroize",
  "zip32",
