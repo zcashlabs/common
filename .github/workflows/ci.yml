@@ -42,6 +42,7 @@ jobs:
       redjubjub: ${{ steps.filter.outputs.redjubjub }}
       sapling_crypto: ${{ steps.filter.outputs.sapling_crypto }}
       sensei: ${{ steps.filter.outputs.sensei }}
+      simd: ${{ steps.filter.outputs.simd }}
       sinsemilla: ${{ steps.filter.outputs.sinsemilla }}
       librustzcash: ${{ steps.filter.outputs.librustzcash }}
       udon: ${{ steps.filter.outputs.udon }}
@@ -100,6 +101,7 @@ jobs:
           redjubjub=false
           sapling_crypto=false
           sensei=false
+          simd=false
           sinsemilla=false
           librustzcash=false
           udon=false
@@ -131,6 +133,7 @@ jobs:
             crates/sensei-artifacts
             crates/sensei-macros
             crates/sensei-shared
+            crates/simd
             crates/sinsemilla
             crates/udon
             crates/zcash_address
@@ -198,6 +201,9 @@ jobs:
               crates/sensei/*|crates/sensei-artifacts/*|crates/sensei-macros/*|crates/sensei-shared/*)
                 sensei=true
                 ;;
+              crates/simd/*)
+                simd=true
+                ;;
               crates/sinsemilla/*)
                 sinsemilla=true
                 ;;
@@ -219,6 +225,7 @@ jobs:
             redjubjub=true
             sapling_crypto=true
             sensei=true
+            simd=true
             sinsemilla=true
             librustzcash=true
             udon=true
@@ -276,6 +283,7 @@ jobs:
             "$redjubjub" == true ||
             "$sapling_crypto" == true ||
             "$sensei" == true ||
+            "$simd" == true ||
             "$sinsemilla" == true ||
             "$librustzcash" == true ||
             "$udon" == true ]]; then
@@ -291,6 +299,7 @@ jobs:
             echo "redjubjub=$redjubjub"
             echo "sapling_crypto=$sapling_crypto"
             echo "sensei=$sensei"
+            echo "simd=$simd"
             echo "sinsemilla=$sinsemilla"
             echo "librustzcash=$librustzcash"
             echo "udon=$udon"
@@ -326,6 +335,9 @@ jobs:
       # One package per invocation: a grouped invocation lets Cargo unify
       # features across the group, masking a package that cannot build
       # against its own manifest alone.
+      - name: zakura-simd / Stable and MSRV checks
+        if: ${{ !cancelled() && matrix.group == 'Udon and equihash' && needs.changes.outputs.simd == 'true' }}
+        run: bash .github/scripts/check_rust_group.sh zakura-simd true true
       - name: zakura-equihash / Stable and MSRV checks
         if: ${{ !cancelled() && matrix.group == 'Udon and equihash' && needs.changes.outputs.equihash == 'true' }}
         run: bash .github/scripts/check_rust_group.sh zakura-equihash true false
