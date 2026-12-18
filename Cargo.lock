@@ -3724,6 +3724,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-simd"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "zakura-sinsemilla"
 version = "7.0.1-rc.3"
 dependencies = [

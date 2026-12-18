@@ -77,6 +77,7 @@ members = [
     "crates/sensei-artifacts",
     "crates/sensei-macros",
     "crates/sensei-shared",
+    "crates/simd",
     "crates/sinsemilla",
     "crates/udon",
     "crates/zcash_address",
@@ -137,6 +138,7 @@ sensei = { package = "zakura-sensei", version = "0.2.0-rc.1", path = "crates/sen
 sensei-artifacts = { package = "zakura-sensei-artifacts", version = "0.3.0-rc.1", path = "crates/sensei-artifacts", default-features = false }
 sensei-macros = { package = "zakura-sensei-macros", version = "0.1.2-rc.1", path = "crates/sensei-macros", default-features = false }
 sensei-shared = { package = "zakura-sensei-shared", version = "0.3.0-rc.1", path = "crates/sensei-shared", default-features = false }
+zakura-simd = { version = "0.1.0", path = "crates/simd", default-features = false }
 sinsemilla = { package = "zakura-sinsemilla", version = "7.0.1-rc.3", path = "crates/sinsemilla", default-features = false }
 udon = { package = "zakura-udon", version = "0.4.0-rc.1", path = "crates/udon", default-features = false }
 zcash_address = { package = "zakura-address", version = "7.0.1-rc.3", path = "crates/zcash_address", default-features = false }
@@ -171,6 +173,9 @@ opt-level = 3
 # packages keeps the test profile's assertions and overflow checks, as above,
 # and makes those runs several times faster.
 [profile.test.package.zakura-udon]
+opt-level = 3
+
+[profile.test.package.zakura-simd]
 opt-level = 3
 
 [profile.test.package.zakura-pasta-curves]
