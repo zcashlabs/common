@@ -300,6 +300,71 @@ impl<F: SqrtTableHelpers> SqrtTables<F> {
 
     /// Lane-wise [`Self::sqrt_alt`] over `K` independent inputs.
     pub fn sqrt_alt_lanes<const K: usize>(&self, u: &[F; K]) -> [(Choice, F); K] {
+        use ff::{Field as _, PrimeField as _};
+
+        // Dispatch Pasta fields through `zakura_simd` multi-lane exponentiation
+        // when a wide (>= 4 `u64`-lane) native backend is available and at least
+        // 3 lanes are decoded; for 2 lanes, 4x64-bit scalar interleaved
+        // Montgomery is faster than a half-empty 4-lane radix-2^29 vector, and
+        // on 128-bit NEON/scalar targets scalar Montgomery is faster at all widths.
+        if K >= 3 && super::simd_field::has_wide_simd() {
+            let mut result: Option<[(Choice, F); K]> = None;
+            if let Some(u_fp) = (u as &dyn core::any::Any).downcast_ref::<[crate::Fp; K]>()
+                && let Some(tables_fp) =
+                    (self as &dyn core::any::Any).downcast_ref::<SqrtTables<crate::Fp>>()
+            {
+                let limbs = u_fp.map(|v| v.0);
+                let [uv, x0, x1, x2, x3] = super::simd_field::sqrt_chain_fp(&limbs);
+                let out_fp: [(Choice, crate::Fp); K] = core::array::from_fn(|k| {
+                    let res = tables_fp.sqrt_finish(
+                        &crate::Fp(uv[k]),
+                        &crate::Fp(x0[k]),
+                        &crate::Fp(x1[k]),
+                        &crate::Fp(x2[k]),
+                        &crate::Fp(x3[k]),
+                    );
+                    let sq = res.square();
+                    let is_square = (sq - u_fp[k]).is_zero();
+                    let is_nonsquare = (sq - crate::Fp::ROOT_OF_UNITY * u_fp[k]).is_zero();
+                    assert!(bool::from(u_fp[k].is_zero() | (is_square ^ is_nonsquare)));
+                    (is_square, res)
+                });
+                if let Some(slot) = (&mut result as &mut dyn core::any::Any)
+                    .downcast_mut::<Option<[(Choice, crate::Fp); K]>>()
+                {
+                    *slot = Some(out_fp);
+                }
+            } else if let Some(u_fq) = (u as &dyn core::any::Any).downcast_ref::<[crate::Fq; K]>()
+                && let Some(tables_fq) =
+                    (self as &dyn core::any::Any).downcast_ref::<SqrtTables<crate::Fq>>()
+            {
+                let limbs = u_fq.map(|v| v.0);
+                let [uv, x0, x1, x2, x3] = super::simd_field::sqrt_chain_fq(&limbs);
+                let out_fq: [(Choice, crate::Fq); K] = core::array::from_fn(|k| {
+                    let res = tables_fq.sqrt_finish(
+                        &crate::Fq(uv[k]),
+                        &crate::Fq(x0[k]),
+                        &crate::Fq(x1[k]),
+                        &crate::Fq(x2[k]),
+                        &crate::Fq(x3[k]),
+                    );
+                    let sq = res.square();
+                    let is_square = (sq - u_fq[k]).is_zero();
+                    let is_nonsquare = (sq - crate::Fq::ROOT_OF_UNITY * u_fq[k]).is_zero();
+                    assert!(bool::from(u_fq[k].is_zero() | (is_square ^ is_nonsquare)));
+                    (is_square, res)
+                });
+                if let Some(slot) = (&mut result as &mut dyn core::any::Any)
+                    .downcast_mut::<Option<[(Choice, crate::Fq); K]>>()
+                {
+                    *slot = Some(out_fq);
+                }
+            }
+            if let Some(out) = result {
+                return out;
+            }
+        }
+
         let v = F::pow_by_t_minus1_over2_lanes(u);
         let uv = mul_lanes(u, &v);
         let x3 = mul_lanes(&uv, &v);
