@@ -39,7 +39,7 @@ udon.workspace = true
 
 [features]
 default = ["prover", "verifier", "multicore"]
-std = []
+std = ["udon/std"]
 prover = ["std", "dep:sensei-macros"]
 verifier = ["std"]
 multicore = ["std", "dep:rayon"]
