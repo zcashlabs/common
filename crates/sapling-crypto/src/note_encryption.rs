@@ -3,7 +3,7 @@
 //! NB: the example code is only covering the post-Canopy case.
 
 use alloc::vec::Vec;
-use blake2b_simd::{Hash as Blake2bHash, Params as Blake2bParams};
+use blake2b_simd::Params as Blake2bParams;
 use ff::PrimeField;
 use rand_core::Rng;
 
@@ -26,10 +26,35 @@ use crate::{
 
 use super::note::ExtractedNoteCommitment;
 
+mod kdf;
+
 pub use crate::keys::{PreparedEphemeralPublicKey, PreparedIncomingViewingKey};
 
 pub const KDF_SAPLING_PERSONALIZATION: &[u8; 16] = b"Zcash_SaplingKDF";
 pub const PRF_OCK_PERSONALIZATION: &[u8; 16] = b"Zcash_Derive_ock";
+
+/// Symmetric key derived by the Sapling note encryption KDF (`BLAKE2b-256`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymmetricKey([u8; 32]);
+
+impl SymmetricKey {
+    /// Returns the 32-byte key slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SymmetricKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for SymmetricKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
 
 /// Sapling PRF^ock.
 ///
@@ -130,7 +155,7 @@ impl Domain for SaplingDomain {
     type EphemeralPublicKey = EphemeralPublicKey;
     type PreparedEphemeralPublicKey = PreparedEphemeralPublicKey;
     type SharedSecret = SharedSecret;
-    type SymmetricKey = Blake2bHash;
+    type SymmetricKey = SymmetricKey;
     type Note = Note;
     type Recipient = PaymentAddress;
     type DiversifiedTransmissionKey = DiversifiedTransmissionKey;
@@ -177,8 +202,11 @@ impl Domain for SaplingDomain {
     /// Sapling KDF for note encryption.
     ///
     /// Implements section 5.4.4.4 of the Zcash Protocol Specification.
-    fn kdf(dhsecret: SharedSecret, epk: &EphemeralKeyBytes) -> Blake2bHash {
-        dhsecret.kdf_sapling(epk)
+    fn kdf(dhsecret: SharedSecret, epk: &EphemeralKeyBytes) -> SymmetricKey {
+        SymmetricKey::from(
+            <[u8; 32]>::try_from(dhsecret.kdf_sapling(epk).as_bytes())
+                .expect("Sapling KDF produces a 32-byte key"),
+        )
     }
 
     fn note_plaintext_bytes(note: &Self::Note, memo: &Self::Memo) -> NotePlaintextBytes {
@@ -289,13 +317,30 @@ impl BatchDomain for SaplingDomain {
         items: impl Iterator<Item = (Option<Self::SharedSecret>, &'a EphemeralKeyBytes)>,
     ) -> Vec<Option<Self::SymmetricKey>> {
         let (shared_secrets, ephemeral_keys): (Vec<_>, Vec<_>) = items.unzip();
+        let total = ephemeral_keys.len();
+        let mut results = vec![None; total];
+        let mut valid_indices = Vec::with_capacity(total);
+        let mut inputs = Vec::with_capacity(total);
 
-        SharedSecret::batch_to_affine(shared_secrets)
+        for (idx, (secret, ephemeral_key)) in SharedSecret::batch_to_affine(shared_secrets)
             .zip(ephemeral_keys)
-            .map(|(secret, ephemeral_key)| {
-                secret.map(|dhsecret| SharedSecret::kdf_sapling_inner(dhsecret, ephemeral_key))
-            })
-            .collect()
+            .enumerate()
+        {
+            if let Some(dhsecret) = secret {
+                valid_indices.push(idx);
+                inputs.push((dhsecret.to_bytes(), &ephemeral_key.0));
+            }
+        }
+
+        if inputs.is_empty() {
+            return results;
+        }
+
+        let keys = kdf::kdf_batch(&inputs);
+        for (idx, key) in valid_indices.into_iter().zip(keys) {
+            results[idx] = Some(key);
+        }
+        results
     }
 
     fn batch_epk(
@@ -1554,5 +1599,111 @@ mod tests {
                     .map(|r| (r, 1))
             );
         }
+    }
+
+    #[test]
+    fn simd_batch_kdf_matches_blake2b_across_all_backends() {
+        use group::Curve;
+
+        let max_len = 65usize;
+        let generator = jubjub::ExtendedPoint::generator();
+        let secrets_affine: Vec<jubjub::AffinePoint> = (1..=(max_len as u64))
+            .map(|i| (generator * jubjub::Scalar::from(i)).to_affine())
+            .collect();
+        let epks: Vec<EphemeralKeyBytes> = (0..max_len)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                for (j, b) in bytes.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(41).wrapping_add(j.wrapping_mul(17))) & 0xff) as u8;
+                }
+                EphemeralKeyBytes(bytes)
+            })
+            .collect();
+        let all_inputs: Vec<([u8; 32], &[u8; 32])> = secrets_affine
+            .iter()
+            .zip(epks.iter())
+            .map(|(s, epk)| (s.to_bytes(), &epk.0))
+            .collect();
+        let all_expected: Vec<super::SymmetricKey> = secrets_affine
+            .iter()
+            .zip(epks.iter())
+            .map(|(s, epk)| {
+                let hash = crate::keys::SharedSecret::kdf_sapling_inner(*s, epk);
+                super::SymmetricKey::from(
+                    <[u8; 32]>::try_from(hash.as_bytes()).expect("32-byte BLAKE2b-256 output"),
+                )
+            })
+            .collect();
+
+        // Cover empty, partial, exact, and multi-chunk sizes for 1, 2, 4, and 8-lane backends.
+        for &len in &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 65] {
+            let op = super::kdf::BatchKdf {
+                inputs: &all_inputs[..len],
+            };
+            let got = zakura_simd::check_dispatch(op);
+            assert_eq!(got, all_expected[..len], "mismatch for batch len {len}");
+        }
+    }
+
+    #[test]
+    fn batch_kdf_handles_empty_all_none_and_interspersed_none() {
+        use zcash_note_encryption::{BatchDomain, Domain};
+
+        let mut rng = OsRng;
+        let ivk = PreparedIncomingViewingKey::new(&SaplingIvk(jubjub::Fr::random(&mut rng)));
+
+        // Empty batch
+        let empty: Vec<(Option<crate::keys::SharedSecret>, &EphemeralKeyBytes)> = Vec::new();
+        assert!(<SaplingDomain as BatchDomain>::batch_kdf(empty.into_iter()).is_empty());
+
+        // All-None batch
+        let dummy_epk = EphemeralKeyBytes([0x5a; 32]);
+        let all_none = (0..10).map(|_| (None, &dummy_epk));
+        assert_eq!(
+            <SaplingDomain as BatchDomain>::batch_kdf(all_none),
+            vec![None; 10]
+        );
+
+        // Mixed Some / None batch across multiple SIMD chunks + remainder.
+        // Non-canonical encoding `[0xff; 32]` fails `SaplingDomain::epk`.
+        let mut epks: Vec<EphemeralKeyBytes> = (1..=35u64)
+            .map(|i| {
+                EphemeralKeyBytes(
+                    (jubjub::SubgroupPoint::generator() * jubjub::Scalar::from(i)).to_bytes(),
+                )
+            })
+            .collect();
+        for &none_idx in &[0, 1, 4, 8, 15, 16, 34] {
+            epks[none_idx] = EphemeralKeyBytes([0xff; 32]);
+        }
+
+        let prepared = <SaplingDomain as BatchDomain>::batch_epk(epks.iter().cloned());
+        let shared_secrets: Vec<Option<crate::keys::SharedSecret>> = prepared
+            .iter()
+            .map(|(epk, _)| {
+                epk.as_ref()
+                    .map(|epk| SaplingDomain::ka_agree_dec(&ivk, epk))
+            })
+            .collect();
+        let expected: Vec<Option<super::SymmetricKey>> = epks
+            .iter()
+            .map(|epk_bytes| {
+                SaplingDomain::epk(epk_bytes).map(|epk| {
+                    let prepared_epk = SaplingDomain::prepare_epk(epk);
+                    let secret = SaplingDomain::ka_agree_dec(&ivk, &prepared_epk);
+                    let hash = secret.kdf_sapling(epk_bytes);
+                    super::SymmetricKey::from(
+                        <[u8; 32]>::try_from(hash.as_bytes()).expect("32-byte BLAKE2b-256 output"),
+                    )
+                })
+            })
+            .collect();
+
+        let got =
+            <SaplingDomain as BatchDomain>::batch_kdf(shared_secrets.into_iter().zip(epks.iter()));
+        assert_eq!(got, expected);
+        assert_eq!(got[0], None);
+        assert_eq!(got[34], None);
+        assert!(got[2].is_some());
     }
 }
