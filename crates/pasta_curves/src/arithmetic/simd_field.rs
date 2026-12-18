@@ -1721,10 +1721,11 @@ impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64, const 
         }
 
         let mut offset = 0;
-        while offset + 2 * w <= N {
+        while offset + w < N {
+            let take1 = (N - offset - w).min(w);
             let x0 = Field29::load_lanes(simd, &self.u[offset..offset + w])
                 .mul::<P0, P1, P2, P3>(simd, c_in);
-            let x1 = Field29::load_lanes(simd, &self.u[offset + w..offset + 2 * w])
+            let x1 = Field29::load_lanes(simd, &self.u[offset + w..offset + w + take1])
                 .mul::<P0, P1, P2, P3>(simd, c_in);
             let res =
                 run_group::<S, P0, P1, P2, P3, 2>(simd, [x0, x1], self.steps, self.final_squarings);
@@ -1736,9 +1737,9 @@ impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64, const 
                 vals[1]
                     .mul::<P0, P1, P2, P3>(simd, c_out)
                     .canonical::<P0, P1, P2, P3>(simd)
-                    .store_lanes(simd, &mut slot[offset + w..offset + 2 * w]);
+                    .store_lanes(simd, &mut slot[offset + w..offset + w + take1]);
             }
-            offset += 2 * w;
+            offset += w + take1;
         }
         while offset < N {
             let take = (N - offset).min(w);
@@ -1861,10 +1862,11 @@ impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64, const 
         }
 
         let mut offset = 0;
-        while offset + 2 * w <= N {
+        while offset + w < N {
+            let take1 = (N - offset - w).min(w);
             let x0 = Field52::load_lanes(simd, &self.u[offset..offset + w])
                 .mul::<P0, P1, P2, P3>(simd, c_in52);
-            let x1 = Field52::load_lanes(simd, &self.u[offset + w..offset + 2 * w])
+            let x1 = Field52::load_lanes(simd, &self.u[offset + w..offset + w + take1])
                 .mul::<P0, P1, P2, P3>(simd, c_in52);
             let res =
                 run_group::<S, P0, P1, P2, P3, 2>(simd, [x0, x1], self.steps, self.final_squarings);
@@ -1876,9 +1878,9 @@ impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64, const 
                 vals[1]
                     .mul::<P0, P1, P2, P3>(simd, c_out)
                     .canonical::<P0, P1, P2, P3>(simd)
-                    .store_lanes(simd, &mut slot[offset + w..offset + 2 * w]);
+                    .store_lanes(simd, &mut slot[offset + w..offset + w + take1]);
             }
-            offset += 2 * w;
+            offset += w + take1;
         }
         while offset < N {
             let take = (N - offset).min(w);

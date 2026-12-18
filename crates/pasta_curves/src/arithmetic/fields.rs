@@ -303,10 +303,11 @@ impl<F: SqrtTableHelpers> SqrtTables<F> {
         use ff::{Field as _, PrimeField as _};
 
         // Dispatch Pasta fields through `zakura_simd` multi-lane exponentiation
-        // when a wide (>= 4 `u64`-lane) native backend is available; on 128-bit
-        // NEON and scalar targets, 4x64-bit scalar Montgomery is faster than
-        // 2-lane radix-2^29 `Field29`.
-        if K >= 2 && super::simd_field::has_wide_simd() {
+        // when a wide (>= 4 `u64`-lane) native backend is available and at least
+        // 3 lanes are decoded; for 2 lanes, 4x64-bit scalar interleaved
+        // Montgomery is faster than a half-empty 4-lane radix-2^29 vector, and
+        // on 128-bit NEON/scalar targets scalar Montgomery is faster at all widths.
+        if K >= 3 && super::simd_field::has_wide_simd() {
             let mut result: Option<[(Choice, F); K]> = None;
             if let Some(u_fp) = (u as &dyn core::any::Any).downcast_ref::<[crate::Fp; K]>()
                 && let Some(tables_fp) =

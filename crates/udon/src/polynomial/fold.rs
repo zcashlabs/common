@@ -82,7 +82,7 @@ pub fn fold_weighted<M: PrimeModulus, S: ReductionState, W: ReductionState>(
         [] => {}
         [input] => scale(input, &weights[0], output),
         [a, b] => fold_two(a, b, &weights[0], &weights[1], output),
-        _ if crate::field::simd_field::has_wide_simd() => {
+        _ if crate::field::simd_field::has_avx512_ifma() => {
             crate::field::simd_field::fold_weighted_lanes(inputs, weights, output)
         }
         _ => fold_columns::<M, S, W, 4>(inputs, weights, output),

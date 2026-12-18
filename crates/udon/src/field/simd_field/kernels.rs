@@ -886,10 +886,24 @@ impl<S: Simd, M: PrimeModulus, St: ReductionState, W: ReductionState> Operation<
 
     #[inline(always)]
     fn portable(self, simd: S) {
+        const WEIGHT_CACHE: usize = 64;
         let w = S::U64_LANES;
         let extent = self.output.len();
         let zero_vec = simd.u64_splat(0);
         let one32 = const { field29::montgomery_scale32::<M>() };
+        let cached = self.weights.len().min(WEIGHT_CACHE);
+        let mut w_cache = [[0u64; 4]; WEIGHT_CACHE];
+        let mut w_zero = [false; WEIGHT_CACHE];
+        for (i, weight) in self.weights[..cached].iter().enumerate() {
+            if weight.is_zero() {
+                w_zero[i] = true;
+            } else if weight.is_one() {
+                w_cache[i] = one32;
+            } else {
+                w_cache[i] =
+                    scale_pow2_mod::<M>(weight.reduce().montgomery_limbs(), field29::SCALE_SHIFT);
+            }
+        }
 
         let mut offset = 0;
         while offset < extent {
@@ -899,14 +913,22 @@ impl<S: Simd, M: PrimeModulus, St: ReductionState, W: ReductionState> Operation<
             let mut pending = 0usize;
             let mut batch_terms = 0usize;
 
-            for (input, weight) in self.inputs.iter().zip(self.weights) {
+            for (idx, (input, weight)) in self.inputs.iter().zip(self.weights).enumerate() {
                 let Some(tail) = input.get(offset..) else {
                     continue;
                 };
-                if tail.is_empty() || weight.is_zero() {
+                if tail.is_empty()
+                    || if idx < cached {
+                        w_zero[idx]
+                    } else {
+                        weight.is_zero()
+                    }
+                {
                     continue;
                 }
-                let w32 = if weight.is_one() {
+                let w32 = if idx < cached {
+                    w_cache[idx]
+                } else if weight.is_one() {
                     one32
                 } else {
                     scale_pow2_mod::<M>(weight.reduce().montgomery_limbs(), field29::SCALE_SHIFT)
@@ -953,10 +975,24 @@ impl<S: Simd, M: PrimeModulus, St: ReductionState, W: ReductionState> Operation<
     where
         S: X86V4C,
     {
+        const WEIGHT_CACHE: usize = 64;
         let w = S::U64_LANES;
         let extent = self.output.len();
         let zero_vec = simd.u64_splat(0);
         let one16 = const { field52::montgomery_scale16::<M>() };
+        let cached = self.weights.len().min(WEIGHT_CACHE);
+        let mut w_cache = [[0u64; 4]; WEIGHT_CACHE];
+        let mut w_zero = [false; WEIGHT_CACHE];
+        for (i, weight) in self.weights[..cached].iter().enumerate() {
+            if weight.is_zero() {
+                w_zero[i] = true;
+            } else if weight.is_one() {
+                w_cache[i] = one16;
+            } else {
+                w_cache[i] =
+                    scale_pow2_mod::<M>(weight.reduce().montgomery_limbs(), field52::SCALE_SHIFT);
+            }
+        }
 
         let mut offset = 0;
         while offset < extent {
@@ -965,14 +1001,22 @@ impl<S: Simd, M: PrimeModulus, St: ReductionState, W: ReductionState> Operation<
             let mut cols = [zero_vec; field52::COLS];
             let mut batch_terms = 0usize;
 
-            for (input, weight) in self.inputs.iter().zip(self.weights) {
+            for (idx, (input, weight)) in self.inputs.iter().zip(self.weights).enumerate() {
                 let Some(tail) = input.get(offset..) else {
                     continue;
                 };
-                if tail.is_empty() || weight.is_zero() {
+                if tail.is_empty()
+                    || if idx < cached {
+                        w_zero[idx]
+                    } else {
+                        weight.is_zero()
+                    }
+                {
                     continue;
                 }
-                let w16 = if weight.is_one() {
+                let w16 = if idx < cached {
+                    w_cache[idx]
+                } else if weight.is_one() {
                     one16
                 } else {
                     scale_pow2_mod::<M>(weight.reduce().montgomery_limbs(), field52::SCALE_SHIFT)

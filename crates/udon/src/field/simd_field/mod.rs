@@ -55,6 +55,24 @@ pub(crate) fn has_wide_simd() -> bool {
     }
 }
 
+/// Returns `true` when the running CPU supports 512-bit AVX-512IFMA
+/// (`NativeX86V4C`, 8-lane `Field52`).
+///
+/// Used by deferred-product kernels (such as `fold_weighted`) where 4x64-bit
+/// scalar `ProductSum` (`MULX`/`ADCX`/`ADOX`) outperforms 4-lane radix-2^29
+/// `Field29` on AVX2, while 8-lane 5x52-bit `vpmadd52` outperforms scalar.
+#[inline]
+pub(crate) fn has_avx512_ifma() -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        zakura_simd::native::NativeX86V4C::new().is_some()
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        false
+    }
+}
+
 /// `2 * x mod p` for canonical `x < p`.
 pub(super) const fn double_mod(x: &Limbs, p: &Limbs) -> Limbs {
     // Both Pasta moduli are below 2^255, so `2 * x` fits four 64-bit limbs.
