@@ -15,7 +15,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std"]
-std = []
+std = ["zakura-simd/std"]
 
 ## Experimental pure Rust Tromp solver support.
 ## Enables runtime CPU detection in the Rust BLAKE2b backend.
@@ -24,6 +24,7 @@ solver = ["dep:libc", "std", "blake2b_simd/std"]
 [dependencies]
 corez = { version = "0.1.1", default-features = false, features = ["alloc"] }
 blake2b_simd = { version = "1", default-features = false }
+zakura-simd = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Huge pages are an optional hint for the solver's anonymous mappings.

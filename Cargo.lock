@@ -3338,6 +3338,7 @@ dependencies = [
  "hex",
  "libc",
  "rand 0.10.2",
+ "zakura-simd",
 ]
 
 [[package]]
