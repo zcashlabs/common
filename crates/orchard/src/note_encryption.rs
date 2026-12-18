@@ -5,7 +5,7 @@ use crate::backend::prelude::*;
 use alloc::vec::Vec;
 use core::fmt;
 
-use blake2b_simd::{Hash, Params};
+use blake2b_simd::Params;
 use zcash_note_encryption::{
     BatchDomain, COMPACT_NOTE_SIZE, Domain, ENC_CIPHERTEXT_SIZE, EphemeralKeyBytes,
     NOTE_PLAINTEXT_SIZE, NotePlaintextBytes, OUT_PLAINTEXT_SIZE, OutPlaintextBytes,
@@ -23,7 +23,32 @@ use crate::{
     value::{NoteValue, ValueCommitment},
 };
 
+mod kdf;
+
 const PRF_OCK_ORCHARD_PERSONALIZATION: &[u8; 16] = b"Zcash_Orchardock";
+
+/// Symmetric key derived by the Orchard note encryption KDF (`BLAKE2b-256`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymmetricKey([u8; 32]);
+
+impl SymmetricKey {
+    /// Returns the 32-byte key slice.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SymmetricKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for SymmetricKey {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
 
 /// Defined in [Zcash Protocol Spec § 5.4.2: Pseudo Random Functions][concreteprfs].
 ///
@@ -211,7 +236,7 @@ impl<P: DomainPolicy> Domain for NoteEncryptionDomain<P> {
     type EphemeralPublicKey = EphemeralPublicKey;
     type PreparedEphemeralPublicKey = PreparedEphemeralPublicKey;
     type SharedSecret = SharedSecret;
-    type SymmetricKey = Hash;
+    type SymmetricKey = SymmetricKey;
     type Note = Note;
     type Recipient = Address;
     type DiversifiedTransmissionKey = DiversifiedTransmissionKey;
@@ -256,7 +281,10 @@ impl<P: DomainPolicy> Domain for NoteEncryptionDomain<P> {
     }
 
     fn kdf(secret: Self::SharedSecret, ephemeral_key: &EphemeralKeyBytes) -> Self::SymmetricKey {
-        secret.kdf_orchard(ephemeral_key)
+        SymmetricKey::from(
+            <[u8; 32]>::try_from(secret.kdf_orchard(ephemeral_key).as_bytes())
+                .expect("Orchard KDF produces a 32-byte key"),
+        )
     }
 
     fn note_plaintext_bytes(note: &Self::Note, memo: &Self::Memo) -> NotePlaintextBytes {
@@ -373,15 +401,32 @@ impl<P: DomainPolicy> BatchDomain for NoteEncryptionDomain<P> {
 
 fn batch_kdf<'a>(
     items: impl Iterator<Item = (Option<SharedSecret>, &'a EphemeralKeyBytes)>,
-) -> Vec<Option<Hash>> {
+) -> Vec<Option<SymmetricKey>> {
     let (shared_secrets, ephemeral_keys): (Vec<_>, Vec<_>) = items.unzip();
+    let total = ephemeral_keys.len();
+    let mut results = vec![None; total];
+    let mut valid_indices = Vec::with_capacity(total);
+    let mut inputs = Vec::with_capacity(total);
 
-    SharedSecret::batch_to_affine(shared_secrets)
+    for (idx, (secret, ephemeral_key)) in SharedSecret::batch_to_affine(shared_secrets)
         .zip(ephemeral_keys)
-        .map(|(secret, ephemeral_key)| {
-            secret.map(|dhsecret| SharedSecret::kdf_orchard_inner(dhsecret, ephemeral_key))
-        })
-        .collect()
+        .enumerate()
+    {
+        if let Some(dhsecret) = secret {
+            valid_indices.push(idx);
+            inputs.push((dhsecret.to_bytes(), &ephemeral_key.0));
+        }
+    }
+
+    if inputs.is_empty() {
+        return results;
+    }
+
+    let keys = kdf::kdf_batch(&inputs);
+    for (idx, key) in valid_indices.into_iter().zip(keys) {
+        results[idx] = Some(key);
+    }
+    results
 }
 
 impl<P: DomainPolicy, T> ShieldedOutput<NoteEncryptionDomain<P>, ENC_CIPHERTEXT_SIZE>
@@ -1100,5 +1145,106 @@ mod tests {
         .map(|s| s.map(|s| s.to_bytes()))
         .collect();
         assert_eq!(batched, expected);
+    }
+
+    #[test]
+    fn simd_batch_kdf_matches_blake2b_across_all_backends() {
+        let max_len = 65usize;
+        let generator = crate::backend::pallas::Point::generator();
+        let secrets_affine: Vec<crate::backend::pallas::Affine> = (1..=(max_len as u64))
+            .map(|i| (generator * crate::backend::pallas::Scalar::from(i)).to_affine())
+            .collect();
+        let epks: Vec<EphemeralKeyBytes> = (0..max_len)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                for (j, b) in bytes.iter_mut().enumerate() {
+                    *b = ((i.wrapping_mul(37).wrapping_add(j.wrapping_mul(13))) & 0xff) as u8;
+                }
+                EphemeralKeyBytes(bytes)
+            })
+            .collect();
+        let all_inputs: Vec<([u8; 32], &[u8; 32])> = secrets_affine
+            .iter()
+            .zip(epks.iter())
+            .map(|(s, epk)| (s.to_bytes(), &epk.0))
+            .collect();
+        let all_expected: Vec<super::SymmetricKey> = secrets_affine
+            .iter()
+            .zip(epks.iter())
+            .map(|(s, epk)| {
+                let hash = crate::keys::SharedSecret::kdf_orchard_inner(*s, epk);
+                super::SymmetricKey::from(
+                    <[u8; 32]>::try_from(hash.as_bytes()).expect("32-byte BLAKE2b-256 output"),
+                )
+            })
+            .collect();
+
+        // Cover empty, partial, exact, and multi-chunk sizes for 1, 2, 4, and 8-lane backends.
+        for &len in &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 65] {
+            let op = super::kdf::BatchKdf {
+                inputs: &all_inputs[..len],
+            };
+            let got = zakura_simd::check_dispatch(op);
+            assert_eq!(got, all_expected[..len], "mismatch for batch len {len}");
+        }
+    }
+
+    #[test]
+    fn batch_kdf_handles_empty_all_none_and_interspersed_none() {
+        let mut rng = OsRng;
+        let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
+        let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
+
+        // Empty batch
+        let empty: Vec<(Option<crate::keys::SharedSecret>, &EphemeralKeyBytes)> = Vec::new();
+        assert!(<OrchardDomain as BatchDomain>::batch_kdf(empty.into_iter()).is_empty());
+
+        // All-None batch
+        let dummy_epk = EphemeralKeyBytes([0x5a; 32]);
+        let all_none = (0..10).map(|_| (None, &dummy_epk));
+        assert_eq!(
+            <OrchardDomain as BatchDomain>::batch_kdf(all_none),
+            vec![None; 10]
+        );
+
+        // Mixed Some / None batch across multiple SIMD chunks + remainder
+        let mut epks: Vec<EphemeralKeyBytes> = (1..=35u64)
+            .map(|i| {
+                EphemeralKeyBytes(
+                    (crate::backend::pallas::Point::generator()
+                        * crate::backend::pallas::Scalar::from(i))
+                    .to_bytes(),
+                )
+            })
+            .collect();
+        for &none_idx in &[0, 1, 4, 8, 15, 16, 34] {
+            epks[none_idx] = EphemeralKeyBytes([0u8; 32]);
+        }
+
+        let prepared = <OrchardDomain as BatchDomain>::batch_epk(epks.iter().cloned());
+        let shared_secrets = <OrchardDomain as BatchDomain>::batch_ka_agree_dec(
+            &ivk,
+            prepared.iter().map(|(p, _)| p.as_ref()),
+        );
+        let expected: Vec<Option<super::SymmetricKey>> = epks
+            .iter()
+            .map(|epk_bytes| {
+                OrchardDomain::epk(epk_bytes).map(|epk| {
+                    let prepared_epk = OrchardDomain::prepare_epk(epk);
+                    let secret = OrchardDomain::ka_agree_dec(&ivk, &prepared_epk);
+                    let hash = secret.kdf_orchard(epk_bytes);
+                    super::SymmetricKey::from(
+                        <[u8; 32]>::try_from(hash.as_bytes()).expect("32-byte BLAKE2b-256 output"),
+                    )
+                })
+            })
+            .collect();
+
+        let got =
+            <OrchardDomain as BatchDomain>::batch_kdf(shared_secrets.into_iter().zip(epks.iter()));
+        assert_eq!(got, expected);
+        assert_eq!(got[0], None);
+        assert_eq!(got[34], None);
+        assert!(got[2].is_some());
     }
 }

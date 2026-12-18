@@ -22,6 +22,7 @@ name = "sapling_crypto"
 aes = { version = "0.9", optional = true }
 bellman = { workspace = true, features = ["groth16"], optional = true }
 blake2b_simd = { version = "1", default-features = false }
+zakura-simd = { workspace = true }
 blake2s_simd = { version = "1", default-features = false }
 bls12_381 = { workspace = true, features = ["alloc"] }
 corez = { version = "0.1.1", features = ["alloc"], default-features = false }
@@ -42,6 +43,7 @@ subtle = { version = "2.6", default-features = false }
 tracing = { version = "0.1", default-features = false }
 zcash_note_encryption = { workspace = true, features = ["alloc", "pre-zip-212"] }
 zcash_spec = "0.2"
+zeroize = { version = "1.4", default-features = false }
 zip32 = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -73,6 +75,7 @@ multicore = ["bellman?/multicore", "dep:rayon"]
 std = [
     "corez/std",
     "redjubjub/std",
+    "zakura-simd/std",
 ]
 temporary-zcashd = []
 test-dependencies = [

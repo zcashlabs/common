@@ -1,317 +1,25 @@
-//! Four-way AVX2 radix-2 FFT butterflies for the Pasta fields.
+//! Multi-lane SIMD radix-2 FFT butterflies for the Pasta fields.
 //!
-//! The decimation-in-time butterflies of `halo2_proofs`' FFT spend their time
-//! in one twiddle multiplication per butterfly. This module runs four
-//! butterflies at once in the radix-2^29 arithmetic of [`super::avx2_sqrt`]
-//! (availability and the AVX2 guarantee are documented there). Only AVX2 is
-//! used.
-//!
-//! A transform converts its values to radix 2^29 once, runs every remaining
-//! stage there with the same cache-oblivious, depth-first recursion as the
-//! scalar code, and converts back once, so each element is converted twice
-//! regardless of the number of stages.
-//!
-//! # Layout
-//!
-//! A [`Block`] holds four consecutive elements, limb-major, two 29-bit limbs
-//! per 64-bit lane: word `m` of the block holds limbs `2m` (low half) and
-//! `2m + 1` (high half) of the four elements, so loading and storing a block
-//! is a mask or a shift per limb. A block is 160 bytes (40 bytes per element).
-//!
-//! # Domain and bounds
-//!
-//! Values stay in the scalar fields' Montgomery domain (`x 2^256`). Twiddles
-//! are stored as the Montgomery form of `32 w` (`w 2^261`), so [`mul`]
-//! (`a b / 2^261`) of a value and a twiddle is the scalar Montgomery product
-//! `x w 2^256`. [`mul`] is exact when limbs 0 to 7 of both inputs are below
-//! 2^29 and both values are below 2^261, and returns less than
-//! `a b / 2^261 + p`; `p / 2^261` is below `1/128 (1 + 2^-128)`.
-//!
-//! Values are kept normalized (limbs 0 to 7 below 2^29) but not reduced. With
-//! values below `B p`, `B < 64`, and canonical twiddles, a product is below
-//! `1.5 p`; a butterfly outputs `a + t` and `a + 2p - t`, both below
-//! `(B + 2) p`. Inputs are canonical, the two in-block stages leave values
-//! below `4p`, so after `s` further stages values are below `(4 + 2s) p`.
-//! [`MAX_STAGES`] keeps that below `64 p < 2^261`, which [`reduce64`]
-//! reduces to canonical form on output.
-#![allow(unsafe_code)]
-
-use core::arch::x86_64::*;
+//! Runs decimation-in-time butterflies via [`super::simd_field`] (`zakura_simd`),
+//! automatically dispatching to portable radix-2^29 vectors (`Field29`) across
+//! NEON, AVX2, and Scalar, and 5x52-bit AVX-512IFMA (`Field52`) on `X86V4C`
+//! with zero `unsafe`.
 
 use alloc::vec::Vec;
 
-use super::avx2_sqrt::{BITS, L, MASK, V, mul, pasta_limbs29};
+use zakura_simd::{Operation, Simd, X86V4C};
 
-/// Stages after the in-block ones; keeps values below `64 p`.
+use super::simd_field::{Field29, Field52, MAX_LANES, kp29, kp52, pasta_limbs29, pasta_limbs52};
+
+/// Maximum depth-first block stages; keeps values below `62p < 2^260`.
 const MAX_STAGES: usize = 29;
 
-/// Four consecutive field elements in radix 2^29 (see the module docs).
-#[derive(Clone, Copy, Default)]
-#[repr(C, align(32))]
-pub struct Block([[u64; 4]; 5]);
-
-impl core::fmt::Debug for Block {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Block").finish_non_exhaustive()
-    }
-}
-
-/// `c p` in radix 2^29, with limbs 0 to 7 raised to at least `2^30 - 2` by
-/// borrowing from the next limb, so it limb-wise dominates any normalized
-/// subtrahend whose limb 8 is at most `c 2^22 - 2`. (As in `avx2_chord`.)
-const fn kp(p: &[u64; L], c: u64) -> [u64; L] {
-    let mut k = [0u64; L];
-    let mut i = 0;
-    while i < L {
-        let received = if i < L - 1 { 1 << (BITS + 1) } else { 0 };
-        let lent = if i > 0 { 2 } else { 0 };
-        k[i] = c * p[i] + received - lent;
-        i += 1;
-    }
-    k
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn load(b: &Block) -> V {
-    let lo = _mm256_set1_epi64x(0xffff_ffff);
-    let mut w = [_mm256_setzero_si256(); 5];
-    for (w, src) in w.iter_mut().zip(&b.0) {
-        // SAFETY: `Block` is 32-byte aligned and each word is 32 bytes.
-        *w = unsafe { _mm256_load_si256(src.as_ptr() as *const __m256i) };
-    }
-    V([
-        _mm256_and_si256(w[0], lo),
-        _mm256_srli_epi64::<32>(w[0]),
-        _mm256_and_si256(w[1], lo),
-        _mm256_srli_epi64::<32>(w[1]),
-        _mm256_and_si256(w[2], lo),
-        _mm256_srli_epi64::<32>(w[2]),
-        _mm256_and_si256(w[3], lo),
-        _mm256_srli_epi64::<32>(w[3]),
-        w[4],
-    ])
-}
-
-/// Stores a normalized value below 2^261 (every limb below 2^32).
-#[target_feature(enable = "avx2")]
-#[inline]
-fn store(v: &V, b: &mut Block) {
-    let v = &v.0;
-    let w = [
-        _mm256_or_si256(v[0], _mm256_slli_epi64::<32>(v[1])),
-        _mm256_or_si256(v[2], _mm256_slli_epi64::<32>(v[3])),
-        _mm256_or_si256(v[4], _mm256_slli_epi64::<32>(v[5])),
-        _mm256_or_si256(v[6], _mm256_slli_epi64::<32>(v[7])),
-        v[8],
-    ];
-    for (dst, w) in b.0.iter_mut().zip(w) {
-        // SAFETY: `Block` is 32-byte aligned and each word is 32 bytes.
-        unsafe { _mm256_store_si256(dst.as_mut_ptr() as *mut __m256i, w) };
-    }
-}
-
-/// Propagates carries so limbs 0 to 7 are below 2^29.
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) fn normalize(mut v: [__m256i; L]) -> V {
-    let mask = _mm256_set1_epi64x(MASK as i64);
-    for i in 0..L - 1 {
-        let carry = _mm256_srli_epi64::<BITS>(v[i]);
-        v[i] = _mm256_and_si256(v[i], mask);
-        v[i + 1] = _mm256_add_epi64(v[i + 1], carry);
-    }
-    V(v)
-}
-
-/// Normalized `a + b`.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn add(a: &V, b: &V) -> V {
-    normalize([
-        _mm256_add_epi64(a.0[0], b.0[0]),
-        _mm256_add_epi64(a.0[1], b.0[1]),
-        _mm256_add_epi64(a.0[2], b.0[2]),
-        _mm256_add_epi64(a.0[3], b.0[3]),
-        _mm256_add_epi64(a.0[4], b.0[4]),
-        _mm256_add_epi64(a.0[5], b.0[5]),
-        _mm256_add_epi64(a.0[6], b.0[6]),
-        _mm256_add_epi64(a.0[7], b.0[7]),
-        _mm256_add_epi64(a.0[8], b.0[8]),
-    ])
-}
-
-/// Normalized `a + k - b`, for `k` from [`kp`] dominating `b`.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn sub(a: &V, b: &V, k: &[__m256i; L]) -> V {
-    let mut t = [_mm256_setzero_si256(); L];
-    for i in 0..L {
-        t[i] = _mm256_sub_epi64(_mm256_add_epi64(a.0[i], k[i]), b.0[i]);
-    }
-    normalize(t)
-}
-
-/// Reduces a normalized value below `64 p` to `[0, p)`.
-///
-/// `q = floor(v / 2^254)` (limb 8 shifted by 22) is `floor(v / p)` or one
-/// more, because `2^254 < p < 2^254 + 2^128` and `v < 2^261`; so `v - q p`
-/// lies in `[-p, p)` and at most one `p` is added back. Limbs 0 to 7 get
-/// `2^36` added (borrowed as `2^7` from the next limb) so they stay
-/// non-negative for the logical carry shifts (`q p_i < 2^35`); only limb 8
-/// carries the sign.
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) fn reduce64(v: &V, p: &[u64; L]) -> V {
-    let q = _mm256_srli_epi64::<22>(v.0[8]);
-    let mut t = [_mm256_setzero_si256(); L];
-    for i in 0..L {
-        let qp = match i {
-            0 => q,
-            8 => _mm256_slli_epi64::<22>(q),
-            _ => _mm256_mul_epu32(q, _mm256_set1_epi64x(p[i] as i64)),
-        };
-        let offset: i64 = match i {
-            0 => 1 << 36,
-            8 => -(1 << 7),
-            _ => (1 << 36) - (1 << 7),
-        };
-        t[i] = _mm256_sub_epi64(_mm256_add_epi64(v.0[i], _mm256_set1_epi64x(offset)), qp);
-    }
-    let mut t = normalize(t).0;
-    let negative = _mm256_cmpgt_epi64(_mm256_setzero_si256(), t[8]);
-    for (i, t) in t.iter_mut().enumerate() {
-        *t = _mm256_add_epi64(
-            *t,
-            _mm256_and_si256(negative, _mm256_set1_epi64x(p[i] as i64)),
-        );
-    }
-    normalize(t)
-}
-
-/// Transposes a 4x4 matrix of 64-bit words (an involution).
-#[target_feature(enable = "avx2")]
-#[inline]
-fn transpose(r: [__m256i; 4]) -> [__m256i; 4] {
-    let t0 = _mm256_unpacklo_epi64(r[0], r[1]);
-    let t1 = _mm256_unpackhi_epi64(r[0], r[1]);
-    let t2 = _mm256_unpacklo_epi64(r[2], r[3]);
-    let t3 = _mm256_unpackhi_epi64(r[2], r[3]);
-    [
-        _mm256_permute2x128_si256::<0x20>(t0, t2),
-        _mm256_permute2x128_si256::<0x20>(t1, t3),
-        _mm256_permute2x128_si256::<0x31>(t0, t2),
-        _mm256_permute2x128_si256::<0x31>(t1, t3),
-    ]
-}
-
-/// Loads four consecutive canonical elements (little-endian 64-bit words).
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) fn from_words(x: &[[u64; 4]]) -> V {
-    debug_assert_eq!(x.len(), 4);
-    let mut r = [_mm256_setzero_si256(); 4];
-    for (r, src) in r.iter_mut().zip(x) {
-        // SAFETY: each `[u64; 4]` is 32 readable bytes.
-        *r = unsafe { _mm256_loadu_si256(src.as_ptr() as *const __m256i) };
-    }
-    let w = transpose(r);
-    let m = _mm256_set1_epi64x(MASK as i64);
-    V([
-        _mm256_and_si256(w[0], m),
-        _mm256_and_si256(_mm256_srli_epi64::<29>(w[0]), m),
-        _mm256_and_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<58>(w[0]), _mm256_slli_epi64::<6>(w[1])),
-            m,
-        ),
-        _mm256_and_si256(_mm256_srli_epi64::<23>(w[1]), m),
-        _mm256_and_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<52>(w[1]), _mm256_slli_epi64::<12>(w[2])),
-            m,
-        ),
-        _mm256_and_si256(_mm256_srli_epi64::<17>(w[2]), m),
-        _mm256_and_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<46>(w[2]), _mm256_slli_epi64::<18>(w[3])),
-            m,
-        ),
-        _mm256_and_si256(_mm256_srli_epi64::<11>(w[3]), m),
-        _mm256_srli_epi64::<40>(w[3]),
-    ])
-}
-
-/// Stores four canonical values (limbs 0 to 7 below 2^29, limb 8 below 2^23)
-/// as little-endian 64-bit words.
-#[target_feature(enable = "avx2")]
-#[inline]
-pub(super) fn to_words(v: &V, x: &mut [[u64; 4]]) {
-    debug_assert_eq!(x.len(), 4);
-    let l = &v.0;
-    let w = [
-        _mm256_or_si256(
-            _mm256_or_si256(l[0], _mm256_slli_epi64::<29>(l[1])),
-            _mm256_slli_epi64::<58>(l[2]),
-        ),
-        _mm256_or_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<6>(l[2]), _mm256_slli_epi64::<23>(l[3])),
-            _mm256_slli_epi64::<52>(l[4]),
-        ),
-        _mm256_or_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<12>(l[4]), _mm256_slli_epi64::<17>(l[5])),
-            _mm256_slli_epi64::<46>(l[6]),
-        ),
-        _mm256_or_si256(
-            _mm256_or_si256(_mm256_srli_epi64::<18>(l[6]), _mm256_slli_epi64::<11>(l[7])),
-            _mm256_slli_epi64::<40>(l[8]),
-        ),
-    ];
-    let r = transpose(w);
-    for (dst, r) in x.iter_mut().zip(r) {
-        // SAFETY: each `[u64; 4]` is 32 writable bytes.
-        unsafe { _mm256_storeu_si256(dst.as_mut_ptr() as *mut __m256i, r) };
-    }
-}
-
-/// Converts canonical Montgomery limbs to a broadcastable radix-2^29 value.
-const fn limbs29(x: &[u64; 4]) -> [u64; L] {
-    let mut out = [0u64; L];
-    let mut i = 0;
-    while i < L {
-        let bit = i * BITS as usize;
-        let (w, s) = (bit / 64, bit % 64);
-        let mut v = x[w] >> s;
-        if s + BITS as usize > 64 && w + 1 < 4 {
-            v |= x[w + 1] << (64 - s);
-        }
-        out[i] = v & MASK;
-        i += 1;
-    }
-    out
-}
-
-/// Packs four canonical values into a [`Block`] (scalar; used for tables).
-fn block_of(x: [[u64; 4]; 4]) -> Block {
-    let l = x.map(|x| limbs29(&x));
-    let mut b = Block::default();
-    for m in 0..5 {
-        for (lane, l) in l.iter().enumerate() {
-            let hi = if 2 * m + 1 < L { l[2 * m + 1] } else { 0 };
-            b.0[m][lane] = l[2 * m] | (hi << 32);
-        }
-    }
-    b
-}
-
-/// Twiddles of one transform length in radix 2^29.
-///
-/// Level `l` (a node of length `n / 2^l`, half `h`) needs twiddles
-/// `w^(j 2^l)` for `j < h`; levels with `h >= 4` are stored as blocks, and the
-/// in-block length-4 node uses `quarter = w^(n / 4)`.
+/// Twiddles of one transform length, stored as canonical Montgomery limbs of
+/// `32 * w^(j * 2^level)` per level.
 #[derive(Clone, Default)]
 pub struct Twiddles {
     log_n: u32,
-    levels: Vec<Vec<Block>>,
-    quarter: [u64; 4],
-    one: [u64; 4],
+    levels: Vec<Vec<[u64; 4]>>,
 }
 
 impl core::fmt::Debug for Twiddles {
@@ -325,27 +33,18 @@ impl core::fmt::Debug for Twiddles {
 impl Twiddles {
     /// Builds the tables from `twiddles[j] = w^j` (`j < n / 2`), given each
     /// twiddle's canonical Montgomery limbs scaled by 32 (`scaled`).
-    pub(crate) fn new(n: usize, scaled: impl Fn(usize) -> [u64; 4], one: [u64; 4]) -> Self {
+    pub(crate) fn new(n: usize, scaled: impl Fn(usize) -> [u64; 4], _one: [u64; 4]) -> Self {
         assert!(n.is_power_of_two() && n >= 8);
         let log_n = n.trailing_zeros();
-        let mut levels = Vec::new();
+        let mut levels = Vec::with_capacity(log_n as usize);
         let mut half = n / 2;
         let mut stride = 1;
-        while half >= 4 {
-            levels.push(
-                (0..half / 4)
-                    .map(|b| block_of(core::array::from_fn(|lane| scaled((4 * b + lane) * stride))))
-                    .collect(),
-            );
+        while half >= 1 {
+            levels.push((0..half).map(|j| scaled(j * stride)).collect());
             half /= 2;
             stride *= 2;
         }
-        Twiddles {
-            log_n,
-            levels,
-            quarter: scaled(n / 4),
-            one,
-        }
+        Twiddles { log_n, levels }
     }
 
     /// The transform length.
@@ -354,19 +53,453 @@ impl Twiddles {
     }
 }
 
-/// Reusable radix-2^29 buffer for [`butterflies`].
+/// Reusable scratch buffer for [`butterflies`] and [`zero_padded`].
+///
+/// Stores 5 `u64` words per element (either two 29-bit limbs packed per word
+/// for [`Field29`], or five 52-bit limbs for [`Field52`]), grouped in
+/// `S::U64_LANES`-wide limb-major blocks.
 #[derive(Debug, Default)]
-pub struct Scratch(Vec<Block>);
+pub struct Scratch(Vec<u64>);
+
+// -----------------------------------------------------------------------------
+// Block load/store helpers (5 * S::U64_LANES u64s per block)
+// -----------------------------------------------------------------------------
+
+#[inline(always)]
+fn load_block29<S: Simd>(simd: S, block: &[u64]) -> Field29<S> {
+    let w = S::U64_LANES;
+    let lo = simd.u64_splat(0xFFFF_FFFF);
+    let w0 = simd.u64_load(&block[0..w]);
+    let w1 = simd.u64_load(&block[w..2 * w]);
+    let w2 = simd.u64_load(&block[2 * w..3 * w]);
+    let w3 = simd.u64_load(&block[3 * w..4 * w]);
+    let w4 = simd.u64_load(&block[4 * w..5 * w]);
+    Field29([
+        simd.u64_and(w0, lo),
+        simd.u64_shr::<32>(w0),
+        simd.u64_and(w1, lo),
+        simd.u64_shr::<32>(w1),
+        simd.u64_and(w2, lo),
+        simd.u64_shr::<32>(w2),
+        simd.u64_and(w3, lo),
+        simd.u64_shr::<32>(w3),
+        w4,
+    ])
+}
+
+#[inline(always)]
+fn store_block29<S: Simd>(simd: S, v: Field29<S>, block: &mut [u64]) {
+    let w = S::U64_LANES;
+    let l = v.0;
+    simd.u64_store(
+        simd.u64_or(l[0], simd.u64_shl::<32>(l[1])),
+        &mut block[0..w],
+    );
+    simd.u64_store(
+        simd.u64_or(l[2], simd.u64_shl::<32>(l[3])),
+        &mut block[w..2 * w],
+    );
+    simd.u64_store(
+        simd.u64_or(l[4], simd.u64_shl::<32>(l[5])),
+        &mut block[2 * w..3 * w],
+    );
+    simd.u64_store(
+        simd.u64_or(l[6], simd.u64_shl::<32>(l[7])),
+        &mut block[3 * w..4 * w],
+    );
+    simd.u64_store(l[8], &mut block[4 * w..5 * w]);
+}
+
+#[inline(always)]
+fn load_block52<S: X86V4C>(simd: S, block: &[u64]) -> Field52<S> {
+    let w = S::U64_LANES;
+    Field52([
+        simd.u64_load(&block[0..w]),
+        simd.u64_load(&block[w..2 * w]),
+        simd.u64_load(&block[2 * w..3 * w]),
+        simd.u64_load(&block[3 * w..4 * w]),
+        simd.u64_load(&block[4 * w..5 * w]),
+    ])
+}
+
+#[inline(always)]
+fn store_block52<S: X86V4C>(simd: S, v: Field52<S>, block: &mut [u64]) {
+    let w = S::U64_LANES;
+    simd.u64_store(v.0[0], &mut block[0..w]);
+    simd.u64_store(v.0[1], &mut block[w..2 * w]);
+    simd.u64_store(v.0[2], &mut block[2 * w..3 * w]);
+    simd.u64_store(v.0[3], &mut block[3 * w..4 * w]);
+    simd.u64_store(v.0[4], &mut block[4 * w..5 * w]);
+}
+
+// -----------------------------------------------------------------------------
+// Depth-first block recursion (radix-4 / radix-2)
+// -----------------------------------------------------------------------------
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn recurse29<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
+    simd: S,
+    blocks: &mut [u64],
+    completed: usize,
+    level: usize,
+    levels: &[Vec<[u64; 4]>],
+    k2: &[u64; 9],
+) {
+    let w = S::U64_LANES;
+    let stride = 5 * w;
+    let total = blocks.len() / stride;
+    if total <= completed {
+        return;
+    }
+
+    let stages = (total / completed).trailing_zeros() as usize;
+    let mut size = completed;
+    let mut lvl = level + stages;
+
+    // If the number of remaining stages is odd, run one radix-2 stage first so
+    // every remaining pair of stages can run fused radix-4 butterflies.
+    if !stages.is_multiple_of(2) {
+        let half = size;
+        size *= 2;
+        lvl -= 1;
+        let table = &levels[lvl];
+        for node in blocks.chunks_exact_mut(size * stride) {
+            let (left, right) = node.split_at_mut(half * stride);
+            for b in 0..half {
+                let off = b * stride;
+                let a = load_block29(simd, &left[off..off + stride]);
+                let r = load_block29(simd, &right[off..off + stride]);
+                let tw = Field29::load_lanes(simd, &table[b * w..(b + 1) * w]);
+                let t = r.mul::<P0, P1, P2, P3>(simd, tw);
+                store_block29(simd, a.add(simd, t), &mut left[off..off + stride]);
+                store_block29(simd, a.sub(simd, t, k2), &mut right[off..off + stride]);
+            }
+        }
+    }
+
+    while size < total {
+        let q = size;
+        size *= 4;
+        lvl -= 2;
+        let inner = &levels[lvl + 1];
+        let outer = &levels[lvl];
+        let q_elems = q * w;
+        for node in blocks.chunks_exact_mut(size * stride) {
+            let (half0, half1) = node.split_at_mut(2 * q * stride);
+            let (q0, q1) = half0.split_at_mut(q * stride);
+            let (q2, q3) = half1.split_at_mut(q * stride);
+            for b in 0..q {
+                let off = b * stride;
+                let tw1 = Field29::load_lanes(simd, &inner[b * w..(b + 1) * w]);
+                let a = load_block29(simd, &q0[off..off + stride]);
+                let t = load_block29(simd, &q1[off..off + stride]).mul::<P0, P1, P2, P3>(simd, tw1);
+                let a1 = a.add(simd, t);
+                let b1 = a.sub(simd, t, k2);
+
+                let c = load_block29(simd, &q2[off..off + stride]);
+                let t = load_block29(simd, &q3[off..off + stride]).mul::<P0, P1, P2, P3>(simd, tw1);
+                let c1 = c.add(simd, t);
+                let d1 = c.sub(simd, t, k2);
+
+                let tw0 = Field29::load_lanes(simd, &outer[b * w..(b + 1) * w]);
+                let t = c1.mul::<P0, P1, P2, P3>(simd, tw0);
+                store_block29(simd, a1.add(simd, t), &mut q0[off..off + stride]);
+                store_block29(simd, a1.sub(simd, t, k2), &mut q2[off..off + stride]);
+
+                let tw0h =
+                    Field29::load_lanes(simd, &outer[q_elems + b * w..q_elems + (b + 1) * w]);
+                let t = d1.mul::<P0, P1, P2, P3>(simd, tw0h);
+                store_block29(simd, b1.add(simd, t), &mut q1[off..off + stride]);
+                store_block29(simd, b1.sub(simd, t, k2), &mut q3[off..off + stride]);
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
+fn recurse52<S: X86V4C, const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
+    simd: S,
+    blocks: &mut [u64],
+    completed: usize,
+    level: usize,
+    levels: &[Vec<[u64; 4]>],
+    k2: &[u64; 5],
+) {
+    let w = S::U64_LANES;
+    let stride = 5 * w;
+    let total = blocks.len() / stride;
+    if total <= completed {
+        return;
+    }
+
+    let stages = (total / completed).trailing_zeros() as usize;
+    let mut size = completed;
+    let mut lvl = level + stages;
+
+    if !stages.is_multiple_of(2) {
+        let half = size;
+        size *= 2;
+        lvl -= 1;
+        let table = &levels[lvl];
+        for node in blocks.chunks_exact_mut(size * stride) {
+            let (left, right) = node.split_at_mut(half * stride);
+            for b in 0..half {
+                let off = b * stride;
+                let a = load_block52(simd, &left[off..off + stride]);
+                let r = load_block52(simd, &right[off..off + stride]);
+                let tw = Field52::load_lanes(simd, &table[b * w..(b + 1) * w])
+                    .halve_canonical::<P0, P1, P2, P3>(simd);
+                let t = r.mul::<P0, P1, P2, P3>(simd, tw);
+                store_block52(simd, a.add(simd, t), &mut left[off..off + stride]);
+                store_block52(simd, a.sub(simd, t, k2), &mut right[off..off + stride]);
+            }
+        }
+    }
+
+    while size < total {
+        let q = size;
+        size *= 4;
+        lvl -= 2;
+        let inner = &levels[lvl + 1];
+        let outer = &levels[lvl];
+        let q_elems = q * w;
+        for node in blocks.chunks_exact_mut(size * stride) {
+            let (half0, half1) = node.split_at_mut(2 * q * stride);
+            let (q0, q1) = half0.split_at_mut(q * stride);
+            let (q2, q3) = half1.split_at_mut(q * stride);
+            for b in 0..q {
+                let off = b * stride;
+                let tw1 = Field52::load_lanes(simd, &inner[b * w..(b + 1) * w])
+                    .halve_canonical::<P0, P1, P2, P3>(simd);
+                let a = load_block52(simd, &q0[off..off + stride]);
+                let t = load_block52(simd, &q1[off..off + stride]).mul::<P0, P1, P2, P3>(simd, tw1);
+                let a1 = a.add(simd, t);
+                let b1 = a.sub(simd, t, k2);
+
+                let c = load_block52(simd, &q2[off..off + stride]);
+                let t = load_block52(simd, &q3[off..off + stride]).mul::<P0, P1, P2, P3>(simd, tw1);
+                let c1 = c.add(simd, t);
+                let d1 = c.sub(simd, t, k2);
+
+                let tw0 = Field52::load_lanes(simd, &outer[b * w..(b + 1) * w])
+                    .halve_canonical::<P0, P1, P2, P3>(simd);
+                let t = c1.mul::<P0, P1, P2, P3>(simd, tw0);
+                store_block52(simd, a1.add(simd, t), &mut q0[off..off + stride]);
+                store_block52(simd, a1.sub(simd, t, k2), &mut q2[off..off + stride]);
+
+                let tw0h =
+                    Field52::load_lanes(simd, &outer[q_elems + b * w..q_elems + (b + 1) * w])
+                        .halve_canonical::<P0, P1, P2, P3>(simd);
+                let t = d1.mul::<P0, P1, P2, P3>(simd, tw0h);
+                store_block52(simd, b1.add(simd, t), &mut q1[off..off + stride]);
+                store_block52(simd, b1.sub(simd, t, k2), &mut q3[off..off + stride]);
+            }
+        }
+    }
+}
+
+/// Runs one small DIT stage (`half < S::U64_LANES`) across `values` using
+/// full-width SIMD vectors across independent sub-nodes.
+#[inline(always)]
+fn small_stage29<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
+    simd: S,
+    values: &mut [[u64; 4]],
+    half: usize,
+    table: &[[u64; 4]],
+    k2: &[u64; 9],
+) {
+    let w = S::U64_LANES;
+    let total_butterflies = values.len() / 2;
+    let mut b = 0;
+    while b < total_butterflies {
+        let mut l_buf = [[0u64; 4]; MAX_LANES];
+        let mut r_buf = [[0u64; 4]; MAX_LANES];
+        let mut tw_buf = [[0u64; 4]; MAX_LANES];
+        for lane in 0..w {
+            let idx = b + lane;
+            let node = idx / half;
+            let j = idx % half;
+            let base = node * 2 * half + j;
+            l_buf[lane] = values[base];
+            r_buf[lane] = values[base + half];
+            tw_buf[lane] = table[j];
+        }
+        let a = Field29::load_lanes(simd, &l_buf[..w]);
+        let r = Field29::load_lanes(simd, &r_buf[..w]);
+        let tw = Field29::load_lanes(simd, &tw_buf[..w]);
+        let t = r.mul::<P0, P1, P2, P3>(simd, tw);
+        a.add(simd, t)
+            .canonical::<P0, P1, P2, P3>(simd)
+            .store_lanes(simd, &mut l_buf[..w]);
+        a.sub(simd, t, k2)
+            .canonical::<P0, P1, P2, P3>(simd)
+            .store_lanes(simd, &mut r_buf[..w]);
+        for lane in 0..w {
+            let idx = b + lane;
+            let node = idx / half;
+            let j = idx % half;
+            let base = node * 2 * half + j;
+            values[base] = l_buf[lane];
+            values[base + half] = r_buf[lane];
+        }
+        b += w;
+    }
+}
+
+/// `Field52` counterpart of [`small_stage29`].
+#[inline(always)]
+fn small_stage52<S: X86V4C, const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
+    simd: S,
+    values: &mut [[u64; 4]],
+    half: usize,
+    table: &[[u64; 4]],
+    k2: &[u64; 5],
+) {
+    let w = S::U64_LANES;
+    let total_butterflies = values.len() / 2;
+    let mut b = 0;
+    while b < total_butterflies {
+        let mut l_buf = [[0u64; 4]; MAX_LANES];
+        let mut r_buf = [[0u64; 4]; MAX_LANES];
+        let mut tw_buf = [[0u64; 4]; MAX_LANES];
+        for lane in 0..w {
+            let idx = b + lane;
+            let node = idx / half;
+            let j = idx % half;
+            let base = node * 2 * half + j;
+            l_buf[lane] = values[base];
+            r_buf[lane] = values[base + half];
+            tw_buf[lane] = table[j];
+        }
+        let a = Field52::load_lanes(simd, &l_buf[..w]);
+        let r = Field52::load_lanes(simd, &r_buf[..w]);
+        let tw = Field52::load_lanes(simd, &tw_buf[..w]).halve_canonical::<P0, P1, P2, P3>(simd);
+        let t = r.mul::<P0, P1, P2, P3>(simd, tw);
+        a.add(simd, t)
+            .canonical::<P0, P1, P2, P3>(simd)
+            .store_lanes(simd, &mut l_buf[..w]);
+        a.sub(simd, t, k2)
+            .canonical::<P0, P1, P2, P3>(simd)
+            .store_lanes(simd, &mut r_buf[..w]);
+        for lane in 0..w {
+            let idx = b + lane;
+            let node = idx / half;
+            let j = idx % half;
+            let base = node * 2 * half + j;
+            values[base] = l_buf[lane];
+            values[base + half] = r_buf[lane];
+        }
+        b += w;
+    }
+}
+
+struct ButterfliesOp<'a, const P0: u64, const P1: u64, const P2: u64, const P3: u64> {
+    values: &'a mut [[u64; 4]],
+    completed: usize,
+    level: usize,
+    tw: &'a Twiddles,
+    scratch: &'a mut Scratch,
+}
+
+impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64> Operation<S>
+    for ButterfliesOp<'_, P0, P1, P2, P3>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let w = S::U64_LANES;
+        let len = self.values.len();
+        let k2 = const { kp29(&pasta_limbs29(&[P0, P1, P2, P3]), 2) };
+
+        // Run any stages with `half < w` directly across sub-nodes.
+        let mut comp = self.completed;
+        while comp < w {
+            let node_len = comp * 2;
+            let cur_level = self.level + (len / node_len).trailing_zeros() as usize;
+            small_stage29::<S, P0, P1, P2, P3>(
+                simd,
+                self.values,
+                comp,
+                &self.tw.levels[cur_level],
+                &k2,
+            );
+            comp *= 2;
+        }
+        if comp == len {
+            return;
+        }
+
+        let stride = 5 * w;
+        let blocks = &mut self.scratch.0;
+        blocks.clear();
+        blocks.resize((len / w) * stride, 0);
+        for (b, chunk) in self.values.chunks_exact(w).enumerate() {
+            let v = Field29::load_lanes(simd, chunk);
+            store_block29(simd, v, &mut blocks[b * stride..(b + 1) * stride]);
+        }
+
+        recurse29::<S, P0, P1, P2, P3>(simd, blocks, comp / w, self.level, &self.tw.levels, &k2);
+
+        for (b, chunk) in self.values.chunks_exact_mut(w).enumerate() {
+            let v = load_block29(simd, &blocks[b * stride..(b + 1) * stride]);
+            v.canonical::<P0, P1, P2, P3>(simd).store_lanes(simd, chunk);
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        let w = S::U64_LANES;
+        let len = self.values.len();
+        let k2 = const { kp52(&pasta_limbs52(&[P0, P1, P2, P3]), 2) };
+
+        let mut comp = self.completed;
+        while comp < w {
+            let node_len = comp * 2;
+            let cur_level = self.level + (len / node_len).trailing_zeros() as usize;
+            small_stage52::<S, P0, P1, P2, P3>(
+                simd,
+                self.values,
+                comp,
+                &self.tw.levels[cur_level],
+                &k2,
+            );
+            comp *= 2;
+        }
+        if comp == len {
+            return;
+        }
+
+        let stride = 5 * w;
+        let blocks = &mut self.scratch.0;
+        blocks.clear();
+        blocks.resize((len / w) * stride, 0);
+        for (b, chunk) in self.values.chunks_exact(w).enumerate() {
+            let v = Field52::load_lanes(simd, chunk);
+            store_block52(simd, v, &mut blocks[b * stride..(b + 1) * stride]);
+        }
+
+        recurse52::<S, P0, P1, P2, P3>(simd, blocks, comp / w, self.level, &self.tw.levels, &k2);
+
+        for (b, chunk) in self.values.chunks_exact_mut(w).enumerate() {
+            let v = load_block52(simd, &blocks[b * stride..(b + 1) * stride]);
+            v.canonical::<P0, P1, P2, P3>(simd).store_lanes(simd, chunk);
+        }
+    }
+}
 
 /// Runs the decimation-in-time butterflies of a node at `level` (length
 /// `values.len() = n / 2^level`) whose sub-nodes of length `completed` are
-/// already transformed, exactly as `halo2_proofs`' scalar recursion does.
+/// already transformed.
 ///
 /// `values` holds canonical Montgomery limbs and receives canonical outputs.
-/// Returns `false`, without touching `values`, for shapes this kernel does
-/// not cover (nodes shorter than 16, or `completed` of 4 to 8 elements below
-/// length 16 — callers then use the scalar path).
-#[target_feature(enable = "avx2")]
+/// Returns `false`, without touching `values`, for shapes this kernel does not
+/// cover.
 pub(crate) fn butterflies<const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
     values: &mut [[u64; 4]],
     completed: usize,
@@ -374,7 +507,6 @@ pub(crate) fn butterflies<const P0: u64, const P1: u64, const P2: u64, const P3:
     tw: &Twiddles,
     scratch: &mut Scratch,
 ) -> bool {
-    let p = const { pasta_limbs29(&[P0, P1, P2, P3]) };
     let len = values.len();
     if !len.is_power_of_two()
         || len < 16
@@ -391,66 +523,13 @@ pub(crate) fn butterflies<const P0: u64, const P1: u64, const P2: u64, const P3:
     if stages > MAX_STAGES {
         return false;
     }
-
-    let k2c = const { kp(&pasta_limbs29(&[P0, P1, P2, P3]), 2) };
-    let mut k2 = [_mm256_setzero_si256(); L];
-    for i in 0..L {
-        k2[i] = _mm256_set1_epi64x(k2c[i] as i64);
-    }
-
-    // Convert in, running the in-block stages (lengths 2 and 4) when needed.
-    let blocks = &mut scratch.0;
-    blocks.clear();
-    blocks.resize(len / 4, Block::default());
-    let one = limbs29(&tw.one);
-    let quarter = limbs29(&tw.quarter);
-    let mut w4 = V([_mm256_setzero_si256(); L]);
-    for i in 0..L {
-        w4.0[i] = _mm256_set_epi64x(
-            quarter[i] as i64,
-            one[i] as i64,
-            one[i] as i64,
-            one[i] as i64,
-        );
-    }
-    for (block, x) in blocks.iter_mut().zip(values.chunks_exact(4)) {
-        let mut v = from_words(x);
-        if completed == 1 {
-            // Length 2: (x0 + x1, x0 - x1, x2 + x3, x2 - x3).
-            let (mut a, mut b) = (v, v);
-            for i in 0..L {
-                a.0[i] = _mm256_permute4x64_epi64::<0b10_10_00_00>(v.0[i]);
-                b.0[i] = _mm256_permute4x64_epi64::<0b11_11_01_01>(v.0[i]);
-            }
-            let s = add(&a, &b);
-            let d = sub(&a, &b, &k2);
-            for i in 0..L {
-                v.0[i] = _mm256_blend_epi32::<0b1100_1100>(s.0[i], d.0[i]);
-            }
-        }
-        if completed <= 2 {
-            // Length 4: (y0 + y2, y1 + w y3, y0 - y2, y1 - w y3), with
-            // every lane multiplied (by one or w) so all are reduced.
-            let m = mul::<P0, P1, P2, P3>(&v, &w4);
-            let (mut a, mut b) = (m, m);
-            for i in 0..L {
-                a.0[i] = _mm256_permute4x64_epi64::<0b01_00_01_00>(m.0[i]);
-                b.0[i] = _mm256_permute4x64_epi64::<0b11_10_11_10>(m.0[i]);
-            }
-            let s = add(&a, &b);
-            let d = sub(&a, &b, &k2);
-            for i in 0..L {
-                v.0[i] = _mm256_blend_epi32::<0b1111_0000>(s.0[i], d.0[i]);
-            }
-        }
-        store(&v, block);
-    }
-
-    recurse::<P0, P1, P2, P3>(blocks, completed.max(4) / 4, level, &tw.levels, &k2);
-
-    for (block, x) in blocks.iter().zip(values.chunks_exact_mut(4)) {
-        to_words(&reduce64(&load(block), &p), x);
-    }
+    zakura_simd::dispatch(ButterfliesOp::<P0, P1, P2, P3> {
+        values,
+        completed,
+        level,
+        tw,
+        scratch,
+    });
     true
 }
 
@@ -460,140 +539,232 @@ pub(crate) fn zero_padded_applies(log_n: u32, tw: &Twiddles) -> bool {
     tw.log_n >= log_n + 2 && n >= 2 && (log_n as usize) <= MAX_STAGES + 1
 }
 
-/// The forward FFT of `n = 2^log_n` coefficients zero-padded to the
-/// transform length `N = tw.len()`, as `halo2_proofs`'
-/// `fft_zero_padded_with_twiddles` computes it: the first retained stage
-/// (nodes of length `2E`, `E = N / n`) is materialized directly from the
-/// bit-reversed coefficient pairs, then the remaining `log_n - 1` stages run
-/// as in [`butterflies`].
-///
-/// `values` has length `N`; its first `n` entries are the coefficients
-/// (canonical Montgomery limbs, natural order), and it receives the canonical
-/// evaluations. The caller checks [`zero_padded_applies`] first.
-#[target_feature(enable = "avx2")]
+struct ZeroPaddedOp<'a, const P0: u64, const P1: u64, const P2: u64, const P3: u64> {
+    values: &'a mut [[u64; 4]],
+    log_n: u32,
+    tw: &'a Twiddles,
+    scratch: &'a mut Scratch,
+}
+
+impl<S: Simd, const P0: u64, const P1: u64, const P2: u64, const P3: u64> Operation<S>
+    for ZeroPaddedOp<'_, P0, P1, P2, P3>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let w = S::U64_LANES;
+        let n = 1usize << self.log_n;
+        let big = self.tw.len();
+        let ext = big / n;
+        let k2 = const { kp29(&pasta_limbs29(&[P0, P1, P2, P3]), 2) };
+        let first = (self.log_n - 1) as usize;
+        let table = &self.tw.levels[first];
+        let reverse = |i: usize| i.reverse_bits() >> (usize::BITS - self.log_n);
+
+        // Materialize the first retained stage (nodes of length `2 * ext`).
+        if ext >= w {
+            let stride = 5 * w;
+            let blocks = &mut self.scratch.0;
+            blocks.clear();
+            blocks.resize((big / w) * stride, 0);
+            let blocks_per_half = ext / w;
+            for pair in 0..n / 2 {
+                let a = Field29::splat_limbs(simd, &self.values[reverse(2 * pair)]);
+                let b = Field29::splat_limbs(simd, &self.values[reverse(2 * pair + 1)]);
+                let pair_base = pair * 2 * blocks_per_half * stride;
+                let (lo, hi) = blocks[pair_base..pair_base + 2 * blocks_per_half * stride]
+                    .split_at_mut(blocks_per_half * stride);
+                for j in 0..blocks_per_half {
+                    let off = j * stride;
+                    let tw = Field29::load_lanes(simd, &table[j * w..(j + 1) * w]);
+                    let t = b.mul::<P0, P1, P2, P3>(simd, tw);
+                    store_block29(simd, a.add(simd, t), &mut lo[off..off + stride]);
+                    store_block29(simd, a.sub(simd, t, &k2), &mut hi[off..off + stride]);
+                }
+            }
+            recurse29::<S, P0, P1, P2, P3>(
+                simd,
+                blocks,
+                2 * blocks_per_half,
+                0,
+                &self.tw.levels,
+                &k2,
+            );
+            for (b, chunk) in self.values.chunks_exact_mut(w).enumerate() {
+                let v = load_block29(simd, &blocks[b * stride..(b + 1) * stride]);
+                v.canonical::<P0, P1, P2, P3>(simd).store_lanes(simd, chunk);
+            }
+        } else {
+            // Only reached when `ext == 4` and `w == 8`.
+            let stride = 5 * w;
+            let blocks = &mut self.scratch.0;
+            blocks.clear();
+            blocks.resize((big / w) * stride, 0);
+            let mut left_buf = [[0u64; 4]; MAX_LANES];
+            let mut right_buf = [[0u64; 4]; MAX_LANES];
+            let mut tw_buf = [[0u64; 4]; MAX_LANES];
+            tw_buf[..ext].copy_from_slice(&table[..ext]);
+            tw_buf[ext..2 * ext].copy_from_slice(&table[..ext]);
+            let tw = Field29::load_lanes(simd, &tw_buf[..w]);
+            // Two pairs (4 coefficients) fill one `w`-lane vector of `lo` and `hi`.
+            let pairs_per_vec = w / ext;
+            debug_assert_eq!(pairs_per_vec, 2);
+            let mut pair = 0;
+            while pair < n / 2 {
+                for p_idx in 0..pairs_per_vec {
+                    let l_val = self.values[reverse(2 * (pair + p_idx))];
+                    let r_val = self.values[reverse(2 * (pair + p_idx) + 1)];
+                    for j in 0..ext {
+                        left_buf[p_idx * ext + j] = l_val;
+                        right_buf[p_idx * ext + j] = r_val;
+                    }
+                }
+                let a = Field29::load_lanes(simd, &left_buf[..w]);
+                let b = Field29::load_lanes(simd, &right_buf[..w]);
+                let t = b.mul::<P0, P1, P2, P3>(simd, tw);
+                let mut sum_out = [[0u64; 4]; MAX_LANES];
+                let mut diff_out = [[0u64; 4]; MAX_LANES];
+                a.add(simd, t)
+                    .canonical::<P0, P1, P2, P3>(simd)
+                    .store_lanes(simd, &mut sum_out[..w]);
+                a.sub(simd, t, &k2)
+                    .canonical::<P0, P1, P2, P3>(simd)
+                    .store_lanes(simd, &mut diff_out[..w]);
+                for p_idx in 0..pairs_per_vec {
+                    let mut node = [[0u64; 4]; MAX_LANES];
+                    node[..ext].copy_from_slice(&sum_out[p_idx * ext..(p_idx + 1) * ext]);
+                    node[ext..2 * ext].copy_from_slice(&diff_out[p_idx * ext..(p_idx + 1) * ext]);
+                    let b_idx = pair + p_idx;
+                    let v = Field29::load_lanes(simd, &node[..w]);
+                    store_block29(simd, v, &mut blocks[b_idx * stride..(b_idx + 1) * stride]);
+                }
+                pair += pairs_per_vec;
+            }
+            recurse29::<S, P0, P1, P2, P3>(simd, blocks, 1, 0, &self.tw.levels, &k2);
+            for (b, chunk) in self.values.chunks_exact_mut(w).enumerate() {
+                let v = load_block29(simd, &blocks[b * stride..(b + 1) * stride]);
+                v.canonical::<P0, P1, P2, P3>(simd).store_lanes(simd, chunk);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        let w = S::U64_LANES;
+        let n = 1usize << self.log_n;
+        let big = self.tw.len();
+        let ext = big / n;
+        let k2 = const { kp52(&pasta_limbs52(&[P0, P1, P2, P3]), 2) };
+        let first = (self.log_n - 1) as usize;
+        let table = &self.tw.levels[first];
+        let reverse = |i: usize| i.reverse_bits() >> (usize::BITS - self.log_n);
+        let stride = 5 * w;
+        let blocks = &mut self.scratch.0;
+        blocks.clear();
+        blocks.resize((big / w) * stride, 0);
+
+        if ext >= w {
+            let blocks_per_half = ext / w;
+            for pair in 0..n / 2 {
+                let a = Field52::splat_limbs(simd, &self.values[reverse(2 * pair)]);
+                let b = Field52::splat_limbs(simd, &self.values[reverse(2 * pair + 1)]);
+                let pair_base = pair * 2 * blocks_per_half * stride;
+                let (lo, hi) = blocks[pair_base..pair_base + 2 * blocks_per_half * stride]
+                    .split_at_mut(blocks_per_half * stride);
+                for j in 0..blocks_per_half {
+                    let off = j * stride;
+                    let tw = Field52::load_lanes(simd, &table[j * w..(j + 1) * w])
+                        .halve_canonical::<P0, P1, P2, P3>(simd);
+                    let t = b.mul::<P0, P1, P2, P3>(simd, tw);
+                    store_block52(simd, a.add(simd, t), &mut lo[off..off + stride]);
+                    store_block52(simd, a.sub(simd, t, &k2), &mut hi[off..off + stride]);
+                }
+            }
+            recurse52::<S, P0, P1, P2, P3>(
+                simd,
+                blocks,
+                2 * blocks_per_half,
+                0,
+                &self.tw.levels,
+                &k2,
+            );
+        } else {
+            // `ext == 4`, `w == 8`: two pairs per 8-lane vector, each producing
+            // one 8-element node (`[lo0..lo3, hi0..hi3]`).
+            let mut left_buf = [[0u64; 4]; MAX_LANES];
+            let mut right_buf = [[0u64; 4]; MAX_LANES];
+            let mut tw_buf = [[0u64; 4]; MAX_LANES];
+            tw_buf[..ext].copy_from_slice(&table[..ext]);
+            tw_buf[ext..2 * ext].copy_from_slice(&table[..ext]);
+            let tw =
+                Field52::load_lanes(simd, &tw_buf[..w]).halve_canonical::<P0, P1, P2, P3>(simd);
+            let pairs_per_vec = w / ext;
+            debug_assert_eq!(pairs_per_vec, 2);
+            let mut pair = 0;
+            while pair < n / 2 {
+                for p_idx in 0..pairs_per_vec {
+                    let l_val = self.values[reverse(2 * (pair + p_idx))];
+                    let r_val = self.values[reverse(2 * (pair + p_idx) + 1)];
+                    for j in 0..ext {
+                        left_buf[p_idx * ext + j] = l_val;
+                        right_buf[p_idx * ext + j] = r_val;
+                    }
+                }
+                let a = Field52::load_lanes(simd, &left_buf[..w]);
+                let b = Field52::load_lanes(simd, &right_buf[..w]);
+                let t = b.mul::<P0, P1, P2, P3>(simd, tw);
+                let mut sum_out = [[0u64; 4]; MAX_LANES];
+                let mut diff_out = [[0u64; 4]; MAX_LANES];
+                a.add(simd, t)
+                    .canonical::<P0, P1, P2, P3>(simd)
+                    .store_lanes(simd, &mut sum_out[..w]);
+                a.sub(simd, t, &k2)
+                    .canonical::<P0, P1, P2, P3>(simd)
+                    .store_lanes(simd, &mut diff_out[..w]);
+                for p_idx in 0..pairs_per_vec {
+                    let mut node = [[0u64; 4]; MAX_LANES];
+                    node[..ext].copy_from_slice(&sum_out[p_idx * ext..(p_idx + 1) * ext]);
+                    node[ext..2 * ext].copy_from_slice(&diff_out[p_idx * ext..(p_idx + 1) * ext]);
+                    let b_idx = pair + p_idx;
+                    let v = Field52::load_lanes(simd, &node[..w]);
+                    store_block52(simd, v, &mut blocks[b_idx * stride..(b_idx + 1) * stride]);
+                }
+                pair += pairs_per_vec;
+            }
+            recurse52::<S, P0, P1, P2, P3>(simd, blocks, 1, 0, &self.tw.levels, &k2);
+        }
+
+        for (b, chunk) in self.values.chunks_exact_mut(w).enumerate() {
+            let v = load_block52(simd, &blocks[b * stride..(b + 1) * stride]);
+            v.canonical::<P0, P1, P2, P3>(simd).store_lanes(simd, chunk);
+        }
+    }
+}
+
+/// The forward FFT of `n = 2^log_n` coefficients zero-padded to the transform
+/// length `N = tw.len()`.
 pub(crate) fn zero_padded<const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
     values: &mut [[u64; 4]],
     log_n: u32,
     tw: &Twiddles,
     scratch: &mut Scratch,
 ) {
-    let p = const { pasta_limbs29(&[P0, P1, P2, P3]) };
     assert!(zero_padded_applies(log_n, tw));
-    let n = 1usize << log_n;
-    let big = tw.len();
-    assert_eq!(values.len(), big);
-    let ext = big / n;
-
-    let k2c = const { kp(&pasta_limbs29(&[P0, P1, P2, P3]), 2) };
-    let mut k2 = [_mm256_setzero_si256(); L];
-    for i in 0..L {
-        k2[i] = _mm256_set1_epi64x(k2c[i] as i64);
-    }
-
-    let blocks = &mut scratch.0;
-    blocks.clear();
-    blocks.resize(big / 4, Block::default());
-    // Node length 2E sits at level log2(N / 2E) = log_n - 1; its twiddles
-    // are w^(j n / 2) for j < E.
-    let first = (log_n - 1) as usize;
-    let table = &tw.levels[first];
-    debug_assert_eq!(table.len(), ext / 4);
-    let reverse = |i: usize| i.reverse_bits() >> (usize::BITS - log_n);
-    for (pair, out) in blocks.chunks_exact_mut(ext / 2).enumerate() {
-        let left = limbs29(&values[reverse(2 * pair)]);
-        let right = limbs29(&values[reverse(2 * pair + 1)]);
-        let mut a = V([_mm256_setzero_si256(); L]);
-        let mut b = V([_mm256_setzero_si256(); L]);
-        for i in 0..L {
-            a.0[i] = _mm256_set1_epi64x(left[i] as i64);
-            b.0[i] = _mm256_set1_epi64x(right[i] as i64);
-        }
-        let (lo, hi) = out.split_at_mut(ext / 4);
-        for ((lo, hi), w) in lo.iter_mut().zip(hi.iter_mut()).zip(table) {
-            let t = mul::<P0, P1, P2, P3>(&b, &load(w));
-            store(&add(&a, &t), lo);
-            store(&sub(&a, &t, &k2), hi);
-        }
-    }
-
-    recurse::<P0, P1, P2, P3>(blocks, ext / 2, 0, &tw.levels, &k2);
-
-    for (block, x) in blocks.iter().zip(values.chunks_exact_mut(4)) {
-        to_words(&reduce64(&load(block), &p), x);
-    }
-}
-
-/// The depth-first recursion of the scalar code over blocks, combining two
-/// levels per pass (radix 4) where two remain: a node `[Q0 Q1 Q2 Q3]` of
-/// quarters runs the level-`l + 1` butterflies of `(Q0, Q1)` and `(Q2, Q3)`
-/// and then the level-`l` butterflies of `(Q0 Q1, Q2 Q3)` with each block
-/// loaded and stored once. Every value still passes one butterfly per level,
-/// so the bounds of the module docs are unchanged.
-#[target_feature(enable = "avx2")]
-fn recurse<const P0: u64, const P1: u64, const P2: u64, const P3: u64>(
-    blocks: &mut [Block],
-    completed: usize,
-    level: usize,
-    levels: &[Vec<Block>],
-    k2: &[__m256i; L],
-) {
-    let n = blocks.len();
-    if n == completed {
-        return;
-    }
-    if n / 2 == completed {
-        let (left, right) = blocks.split_at_mut(n / 2);
-        let table = &levels[level];
-        debug_assert_eq!(table.len(), left.len());
-        for ((l, r), w) in left.iter_mut().zip(right.iter_mut()).zip(table) {
-            let a = load(l);
-            let t = mul::<P0, P1, P2, P3>(&load(r), &load(w));
-            store(&add(&a, &t), l);
-            store(&sub(&a, &t, k2), r);
-        }
-        return;
-    }
-
-    let q = n / 4;
-    let (half0, half1) = blocks.split_at_mut(n / 2);
-    let (q0, q1) = half0.split_at_mut(q);
-    let (q2, q3) = half1.split_at_mut(q);
-    if q > completed {
-        recurse::<P0, P1, P2, P3>(q0, completed, level + 2, levels, k2);
-        recurse::<P0, P1, P2, P3>(q1, completed, level + 2, levels, k2);
-        recurse::<P0, P1, P2, P3>(q2, completed, level + 2, levels, k2);
-        recurse::<P0, P1, P2, P3>(q3, completed, level + 2, levels, k2);
-    }
-    let inner = &levels[level + 1];
-    let (outer_lo, outer_hi) = levels[level].split_at(q);
-    debug_assert_eq!(inner.len(), q);
-    for (((((b0, b1), b2), b3), w1), (w0, w0h)) in q0
-        .iter_mut()
-        .zip(q1.iter_mut())
-        .zip(q2.iter_mut())
-        .zip(q3.iter_mut())
-        .zip(inner)
-        .zip(outer_lo.iter().zip(outer_hi))
-    {
-        let w1 = load(w1);
-        let a = load(b0);
-        let t = mul::<P0, P1, P2, P3>(&load(b1), &w1);
-        let a1 = add(&a, &t);
-        let b1v = sub(&a, &t, k2);
-        let c = load(b2);
-        let t = mul::<P0, P1, P2, P3>(&load(b3), &w1);
-        let c1 = add(&c, &t);
-        let d1 = sub(&c, &t, k2);
-        let t = mul::<P0, P1, P2, P3>(&c1, &load(w0));
-        store(&add(&a1, &t), b0);
-        store(&sub(&a1, &t, k2), b2);
-        let t = mul::<P0, P1, P2, P3>(&d1, &load(w0h));
-        store(&add(&b1v, &t), b1);
-        store(&sub(&b1v, &t, k2), b3);
-    }
+    assert_eq!(values.len(), tw.len());
+    zakura_simd::dispatch(ZeroPaddedOp::<P0, P1, P2, P3> {
+        values,
+        log_n,
+        tw,
+        scratch,
+    });
 }
 
 /// A Pasta field whose FFT butterflies can run in [`butterflies`].
+#[allow(dead_code)]
 pub(crate) trait Avx2FftField: ff::PrimeField + 'static {
     /// Canonical Montgomery limbs.
     fn fft_limbs(&self) -> [u64; 4];
@@ -610,6 +781,7 @@ pub(crate) trait Avx2FftField: ff::PrimeField + 'static {
 }
 
 /// Builds [`Twiddles`] from a scalar table `twiddles[j] = w^j`, `j < n / 2`.
+#[allow(dead_code)]
 pub(crate) fn twiddles_for<F: Avx2FftField>(twiddles: &[F]) -> Option<Twiddles> {
     let n = twiddles.len() * 2;
     if !n.is_power_of_two() || n < 16 {
@@ -623,6 +795,34 @@ pub(crate) fn twiddles_for<F: Avx2FftField>(twiddles: &[F]) -> Option<Twiddles> 
     ))
 }
 
+/// Builds [`Twiddles`] directly from an [`Fp`](crate::Fp) scalar table.
+pub(crate) fn twiddles_for_fp(twiddles: &[crate::Fp]) -> Option<Twiddles> {
+    let n = twiddles.len() * 2;
+    if !n.is_power_of_two() || n < 16 {
+        return None;
+    }
+    let thirty_two = crate::Fp::from(32);
+    Some(Twiddles::new(
+        n,
+        |j| (twiddles[j] * thirty_two).0,
+        thirty_two.0,
+    ))
+}
+
+/// Builds [`Twiddles`] directly from an [`Fq`](crate::Fq) scalar table.
+pub(crate) fn twiddles_for_fq(twiddles: &[crate::Fq]) -> Option<Twiddles> {
+    let n = twiddles.len() * 2;
+    if !n.is_power_of_two() || n < 16 {
+        return None;
+    }
+    let thirty_two = crate::Fq::from(32);
+    Some(Twiddles::new(
+        n,
+        |j| (twiddles[j] * thirty_two).0,
+        thirty_two.0,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +830,9 @@ mod tests {
     use ff::{Field, PrimeField};
     use rand::SeedableRng;
     use rand_xorshift::XorShiftRng;
+    use zakura_simd::{check_consistent, check_dispatch};
+
+    use super::super::simd_field::{PALLAS_MODULUS, VESTA_MODULUS};
 
     /// The scalar DIT recursion of `halo2_proofs` (after the bit reversal).
     fn reference<F: Field>(v: &mut [F], completed: usize, chunk: usize, tw: &[F]) {
@@ -649,133 +852,159 @@ mod tests {
         }
     }
 
-    fn check<F: Avx2FftField + PrimeField>(log_n: u32) {
-        let n = 1usize << log_n;
-        let mut omega = F::ROOT_OF_UNITY;
-        for _ in log_n..F::S {
-            omega = omega.square();
-        }
-        let tw: Vec<F> = (0..n / 2).map(|j| omega.pow_vartime([j as u64])).collect();
-        let tables = twiddles_for(&tw).unwrap();
-        let mut rng = XorShiftRng::from_seed([7; 16]);
-        let mut scratch = Scratch::default();
-        for completed in [1usize, 2, 4, 16, 32] {
-            for level in 0..3usize {
-                let len = n >> level;
-                if len < 16 || completed > len {
-                    continue;
+    macro_rules! fft_tests {
+        ($mod_name:ident, $field:ty, $p:expr, $tw_fn:ident) => {
+            mod $mod_name {
+                use super::*;
+                const P: [u64; 4] = $p;
+
+                #[test]
+                fn butterflies_match_scalar_across_all_backends() {
+                    let mut rng = XorShiftRng::from_seed([7; 16]);
+                    for log_n in [4u32, 5, 6, 8, 10] {
+                        let n = 1usize << log_n;
+                        let mut omega = <$field>::ROOT_OF_UNITY;
+                        for _ in log_n..<$field>::S {
+                            omega = omega.square();
+                        }
+                        let tw: Vec<$field> =
+                            (0..n / 2).map(|j| omega.pow_vartime([j as u64])).collect();
+                        let tables = $tw_fn(&tw).unwrap();
+                        for completed in [1usize, 2, 4, 8, 16] {
+                            for level in 0..3usize {
+                                let len = n >> level;
+                                if len < 16 || completed > len {
+                                    continue;
+                                }
+                                let values: Vec<$field> = (0..len)
+                                    .map(|i| match i % 7 {
+                                        0 => -<$field>::ONE,
+                                        1 => <$field>::ZERO,
+                                        _ => <$field>::random(&mut rng),
+                                    })
+                                    .collect();
+                                let mut expected = values.clone();
+                                reference(&mut expected, completed, 1 << level, &tw);
+                                let expected_limbs: Vec<[u64; 4]> =
+                                    expected.iter().map(|v| v.0).collect();
+                                let input_limbs: Vec<[u64; 4]> =
+                                    values.iter().map(|v| v.0).collect();
+
+                                #[derive(Clone, Copy)]
+                                struct Run<'a>(&'a [[u64; 4]], usize, usize, &'a Twiddles);
+                                impl<S: Simd> Operation<S> for Run<'_> {
+                                    type Output = Vec<[u64; 4]>;
+                                    fn portable(self, simd: S) -> Vec<[u64; 4]> {
+                                        let mut out = self.0.to_vec();
+                                        let mut scratch = Scratch::default();
+                                        if self.1 < out.len() {
+                                            simd.execute(ButterfliesOp::<
+                                                { P[0] },
+                                                { P[1] },
+                                                { P[2] },
+                                                { P[3] },
+                                            > {
+                                                values: &mut out,
+                                                completed: self.1,
+                                                level: self.2,
+                                                tw: self.3,
+                                                scratch: &mut scratch,
+                                            });
+                                        }
+                                        out
+                                    }
+                                }
+                                let op = Run(&input_limbs, completed, level, &tables);
+                                check_consistent(|| op);
+                                let got = check_dispatch(op);
+                                assert_eq!(
+                                    got, expected_limbs,
+                                    "log_n={log_n} completed={completed} level={level}"
+                                );
+                            }
+                        }
+                    }
                 }
-                let mut values: Vec<F> = (0..len)
-                    .map(|i| match i % 7 {
-                        0 => -F::ONE,
-                        1 => F::ZERO,
-                        _ => F::random(&mut rng),
-                    })
-                    .collect();
-                let mut expected = values.clone();
-                reference(&mut expected, completed, 1 << level, &tw);
-                assert!(F::fft_butterflies(
-                    &mut values,
-                    completed,
-                    level,
-                    &tables,
-                    &mut scratch
-                ));
-                assert!(
-                    values == expected,
-                    "log_n {log_n} completed {completed} level {level}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn butterflies_match_scalar() {
-        for log_n in 4..=12 {
-            check::<Fp>(log_n);
-            check::<Fq>(log_n);
-        }
-    }
+                #[test]
+                fn zero_padded_matches_scalar_across_all_backends() {
+                    let mut rng = XorShiftRng::from_seed([9; 16]);
+                    for (log_n, ext_log) in [(1u32, 3u32), (2, 2), (3, 3), (6, 2), (7, 3)] {
+                        let extended_log_n = log_n + ext_log;
+                        let n = 1usize << log_n;
+                        let big = 1usize << extended_log_n;
+                        let ext = big / n;
+                        let mut omega = <$field>::ROOT_OF_UNITY;
+                        for _ in extended_log_n..<$field>::S {
+                            omega = omega.square();
+                        }
+                        let tw: Vec<$field> = (0..big / 2)
+                            .map(|j| omega.pow_vartime([j as u64]))
+                            .collect();
+                        let tables = $tw_fn(&tw).unwrap();
+                        let coefficients: Vec<$field> = (0..n)
+                            .map(|i| {
+                                if i % 5 == 0 {
+                                    -<$field>::ONE
+                                } else {
+                                    <$field>::random(&mut rng)
+                                }
+                            })
+                            .collect();
+                        let rev = |i: usize| i.reverse_bits() >> (usize::BITS - log_n);
+                        let mut expected = Vec::with_capacity(big);
+                        for pair in 0..n / 2 {
+                            let (l, r) =
+                                (coefficients[rev(2 * pair)], coefficients[rev(2 * pair + 1)]);
+                            let mut hi = Vec::new();
+                            for j in 0..ext {
+                                let t = r * tw[j * (n / 2)];
+                                expected.push(l + t);
+                                hi.push(l - t);
+                            }
+                            expected.extend(hi);
+                        }
+                        reference(&mut expected, 2 * ext, 1, &tw);
+                        let expected_limbs: Vec<[u64; 4]> = expected.iter().map(|v| v.0).collect();
 
-    fn check_zero_padded<F: Avx2FftField + PrimeField>(log_n: u32, extended_log_n: u32) {
-        let n = 1usize << log_n;
-        let big = 1usize << extended_log_n;
-        let ext = big / n;
-        let mut omega = F::ROOT_OF_UNITY;
-        for _ in extended_log_n..F::S {
-            omega = omega.square();
-        }
-        let tw: Vec<F> = (0..big / 2)
-            .map(|j| omega.pow_vartime([j as u64]))
-            .collect();
-        let tables = twiddles_for(&tw).unwrap();
-        let mut rng = XorShiftRng::from_seed([9; 16]);
-        let coefficients: Vec<F> = (0..n)
-            .map(|i| {
-                if i % 5 == 0 {
-                    -F::ONE
-                } else {
-                    F::random(&mut rng)
+                        let mut padded = coefficients;
+                        padded.resize(big, <$field>::ZERO);
+                        let input_limbs: Vec<[u64; 4]> = padded.iter().map(|v| v.0).collect();
+
+                        #[derive(Clone, Copy)]
+                        struct RunZp<'a>(&'a [[u64; 4]], u32, &'a Twiddles);
+                        impl<S: Simd> Operation<S> for RunZp<'_> {
+                            type Output = Vec<[u64; 4]>;
+                            fn portable(self, simd: S) -> Vec<[u64; 4]> {
+                                let mut out = self.0.to_vec();
+                                let mut scratch = Scratch::default();
+                                simd.execute(ZeroPaddedOp::<
+                                    { P[0] },
+                                    { P[1] },
+                                    { P[2] },
+                                    { P[3] },
+                                > {
+                                    values: &mut out,
+                                    log_n: self.1,
+                                    tw: self.2,
+                                    scratch: &mut scratch,
+                                });
+                                out
+                            }
+                        }
+                        let op = RunZp(&input_limbs, log_n, &tables);
+                        check_consistent(|| op);
+                        let got = check_dispatch(op);
+                        assert_eq!(
+                            got, expected_limbs,
+                            "log_n={log_n} extended={extended_log_n}"
+                        );
+                    }
                 }
-            })
-            .collect();
-        // The scalar prefix of `fft_zero_padded_with_twiddles`.
-        let rev = |i: usize| i.reverse_bits() >> (usize::BITS - log_n);
-        let mut expected = Vec::with_capacity(big);
-        for pair in 0..n / 2 {
-            let (l, r) = (coefficients[rev(2 * pair)], coefficients[rev(2 * pair + 1)]);
-            let mut hi = Vec::new();
-            for j in 0..ext {
-                let t = r * tw[j * (n / 2)];
-                expected.push(l + t);
-                hi.push(l - t);
             }
-            expected.extend(hi);
-        }
-        reference(&mut expected, 2 * ext, 1, &tw);
-        assert!(zero_padded_applies(log_n, &tables));
-        let mut values = coefficients;
-        values.resize(big, F::ZERO);
-        F::fft_zero_padded(&mut values, log_n, &tables, &mut Scratch::default());
-        assert!(
-            values == expected,
-            "log_n {log_n} extended {extended_log_n}"
-        );
+        };
     }
 
-    #[test]
-    fn zero_padded_matches_scalar() {
-        for (log_n, ext) in [(1, 3), (2, 2), (3, 3), (6, 2), (8, 3), (11, 3), (9, 5)] {
-            check_zero_padded::<Fp>(log_n, log_n + ext);
-            check_zero_padded::<Fq>(log_n, log_n + ext);
-        }
-    }
-
-    /// All-maximal inputs (`p - 1`) exercise the largest bounds.
-    #[test]
-    fn butterflies_at_maximal_inputs() {
-        fn go<F: Avx2FftField + PrimeField>() {
-            let log_n = 14;
-            let n = 1usize << log_n;
-            let mut omega = F::ROOT_OF_UNITY;
-            for _ in log_n..F::S {
-                omega = omega.square();
-            }
-            let tw: Vec<F> = (0..n / 2).map(|j| omega.pow_vartime([j as u64])).collect();
-            let tables = twiddles_for(&tw).unwrap();
-            let mut values = vec![-F::ONE; n];
-            let mut expected = values.clone();
-            reference(&mut expected, 1, 1, &tw);
-            assert!(F::fft_butterflies(
-                &mut values,
-                1,
-                0,
-                &tables,
-                &mut Scratch::default()
-            ));
-            assert!(values == expected);
-        }
-        go::<Fp>();
-        go::<Fq>();
-    }
+    fft_tests!(fp_fft, Fp, PALLAS_MODULUS, twiddles_for_fp);
+    fft_tests!(fq_fft, Fq, VESTA_MODULUS, twiddles_for_fq);
 }

@@ -3,32 +3,28 @@
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
 // BLAKE2b batches used by the Rust Tromp solver.
+#![forbid(unsafe_code)]
 
 use blake2b_simd::State;
 
 use crate::params::Params;
 
-#[cfg(target_arch = "x86_64")]
-mod native;
+mod simd;
 
-/// Owns the reference state and an optional cache for solver hash batches.
+/// Owns the reference state and an optional SIMD midstate cache for solver hash batches.
 pub(super) struct SolverHashState {
     reference: State,
     hash_len: usize,
-    #[cfg(target_arch = "x86_64")]
-    native: Option<native::Context>,
+    simd: Option<simd::Context>,
 }
 
 impl SolverHashState {
     /// The owned state must already include `input` and `nonce` with `params`.
     pub(super) fn new(reference: State, input: &[u8], nonce: &[u8], params: Params) -> Self {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (input, nonce, params);
         Self {
             reference,
             hash_len: params.hash_output() as usize,
-            #[cfg(target_arch = "x86_64")]
-            native: native::Context::new(
+            simd: simd::Context::new(
                 input,
                 nonce,
                 params.n,
@@ -40,11 +36,11 @@ impl SolverHashState {
 
     /// Tries to generate complete eight-lane batches of digest words.
     ///
-    /// The cached AVX-512 backend writes little-endian [`u64`] words. If that
-    /// backend is unavailable, this returns `false` without modifying `output`.
-    /// `WORDS` must match the configured digest length rounded to whole words;
-    /// only digest-length bytes in the final word are defined. The last block
-    /// index must fit in [`u32`].
+    /// The cached SIMD backend writes little-endian [`u64`] words. If the
+    /// prefix cannot use the cached single-final-block path, this returns
+    /// `false` without modifying `output`. `WORDS` must match the configured
+    /// digest length rounded to whole words; only digest-length bytes in the
+    /// final word are defined. The last block index must fit in [`u32`].
     pub(super) fn try_generate_words<const WORDS: usize>(
         &self,
         first_index: u32,
@@ -60,9 +56,8 @@ impl SolverHashState {
                     .checked_add(u32::try_from(count - 1).unwrap())
                     .is_some()
         );
-        #[cfg(target_arch = "x86_64")]
-        if let Some(native) = &self.native {
-            return native.generate_words(first_index, output);
+        if let Some(simd) = &self.simd {
+            return simd.generate_words(first_index, output);
         }
         false
     }
@@ -80,9 +75,8 @@ impl SolverHashState {
                     .checked_add(u32::try_from(count - 1).unwrap())
                     .is_some()
         );
-        #[cfg(target_arch = "x86_64")]
-        if let Some(native) = &self.native {
-            native.generate(first_index, output);
+        if let Some(simd) = &self.simd {
+            simd.generate(first_index, output);
             return;
         }
         for (offset, output) in output.chunks_exact_mut(self.hash_len).enumerate() {
@@ -115,8 +109,7 @@ mod tests {
             SolverHashState {
                 reference: state.clone(),
                 hash_len: hash_len as usize,
-                #[cfg(target_arch = "x86_64")]
-                native: None,
+                simd: None,
             },
             SolverHashState::new(state, &header, &[0x5a; 32], PARAMS),
         ];
@@ -188,8 +181,7 @@ mod tests {
             let fallback = SolverHashState {
                 reference: reference.clone(),
                 hash_len: PARAMS.hash_output() as usize,
-                #[cfg(target_arch = "x86_64")]
-                native: None,
+                simd: None,
             };
             for state in [cached, fallback] {
                 for blocks in [0, 1, 2, 8] {
@@ -197,13 +189,7 @@ mod tests {
                         let guard = [[0xfeed_face_cafe_beef; LANES]; WORDS];
                         let mut output = vec![guard; blocks + 2];
                         let generated = state.try_generate_words(first, &mut output[1..blocks + 1]);
-                        #[cfg(target_arch = "x86_64")]
-                        assert_eq!(
-                            generated,
-                            state.native.is_some() && std::is_x86_feature_detected!("avx512f")
-                        );
-                        #[cfg(not(target_arch = "x86_64"))]
-                        assert!(!generated);
+                        assert_eq!(generated, state.simd.is_some());
                         if !generated {
                             assert!(output.iter().all(|&batch| batch == guard));
                             let mut compact = vec![0; blocks * LANES * state.hash_len];

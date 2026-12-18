@@ -10,7 +10,7 @@ use super::{
 };
 use crate::exec::{TaskBudget, for_each_chunk_mut};
 use crate::field::pasta::butterfly::{
-    butterfly, butterfly_dif, butterfly_pair, divide_by_power_of_two, scale,
+    butterfly, butterfly_dif, butterfly_pair, butterfly_simd, divide_by_power_of_two, scale,
 };
 
 #[cfg(test)]
@@ -352,8 +352,61 @@ impl<'a, M: PrimeModulus, const MODE: u8> Schedule<'_, 'a, '_, M, MODE> {
         start: usize,
         powers: P,
     ) {
-        let mut power = powers.at(start);
+        const SIMD_BLOCK: usize = 16;
         let len = left.len();
+        if len >= SIMD_BLOCK && crate::field::simd_field::has_wide_simd() {
+            let mut power = powers.at(start);
+            let mut tw_buf = [PastaField::<M>::ONE; SIMD_BLOCK];
+            let mut offset = 0;
+            while offset + SIMD_BLOCK <= len {
+                for (j, slot) in tw_buf.iter_mut().enumerate() {
+                    let index = start + offset + j;
+                    *slot = if index == 0 { PastaField::ONE } else { power };
+                    if offset + j + 1 < len {
+                        power = powers.next(index + 1, power);
+                    }
+                }
+                if Self::DIF {
+                    butterfly_simd::<M, true>(
+                        &mut left[offset..offset + SIMD_BLOCK],
+                        &mut right[offset..offset + SIMD_BLOCK],
+                        &tw_buf,
+                    );
+                } else {
+                    butterfly_simd::<M, false>(
+                        &mut left[offset..offset + SIMD_BLOCK],
+                        &mut right[offset..offset + SIMD_BLOCK],
+                        &tw_buf,
+                    );
+                }
+                offset += SIMD_BLOCK;
+            }
+            if offset < len {
+                let rem = len - offset;
+                for (j, slot) in tw_buf[..rem].iter_mut().enumerate() {
+                    let index = start + offset + j;
+                    *slot = if index == 0 { PastaField::ONE } else { power };
+                    if j + 1 < rem {
+                        power = powers.next(index + 1, power);
+                    }
+                }
+                if Self::DIF {
+                    butterfly_simd::<M, true>(
+                        &mut left[offset..],
+                        &mut right[offset..],
+                        &tw_buf[..rem],
+                    );
+                } else {
+                    butterfly_simd::<M, false>(
+                        &mut left[offset..],
+                        &mut right[offset..],
+                        &tw_buf[..rem],
+                    );
+                }
+            }
+            return;
+        }
+        let mut power = powers.at(start);
         let mut low = left.chunks_exact_mut(2);
         let mut high = right.chunks_exact_mut(2);
         for (offset, (left, right)) in low.by_ref().zip(high.by_ref()).enumerate() {

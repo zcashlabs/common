@@ -625,20 +625,47 @@ fn affine_ladder<C: PastaCurve, E: CurveTableEntry<C>>(
         let group = entries.group(index);
         *result = eisenstein::decoded_point(group, top).to_projective();
     }
+    const SIMD_TILE: usize = 8;
+    let use_wide_simd = crate::field::simd_field::has_wide_simd();
     for &code in digits.iter().rev() {
         if code.is_zero() {
             for (d, p) in denom.iter_mut().zip(output.iter()) {
                 *d = p.y.double();
             }
             invert_nonzero(denom, prefix);
-            for (p, d) in output.iter_mut().zip(denom.iter()) {
-                let xx = p.x.square();
-                let slope = xx.double().add(&xx).mul(d);
-                let x = slope.square().sub(&p.x.double());
-                p.y = slope.mul(&p.x.sub(&x)).sub(&p.y);
-                p.x = x;
+            if use_wide_simd {
+                let mut offset = 0;
+                while offset < n {
+                    let take = (n - offset).min(SIMD_TILE);
+                    let mut xs = [[0u64; 4]; SIMD_TILE];
+                    let mut ys = [[0u64; 4]; SIMD_TILE];
+                    let mut invs = [[0u64; 4]; SIMD_TILE];
+                    for j in 0..take {
+                        xs[j] = output[offset + j].x.montgomery_limbs();
+                        ys[j] = output[offset + j].y.montgomery_limbs();
+                        invs[j] = denom[offset + j].montgomery_limbs();
+                    }
+                    crate::field::simd_field::affine_ladder_double::<C::Base>(
+                        &mut xs[..take],
+                        &mut ys[..take],
+                        &invs[..take],
+                    );
+                    for j in 0..take {
+                        output[offset + j].x = PastaField::from_montgomery_limbs(xs[j]);
+                        output[offset + j].y = PastaField::from_montgomery_limbs(ys[j]);
+                    }
+                    offset += take;
+                }
+            } else {
+                for (p, d) in output.iter_mut().zip(denom.iter()) {
+                    let xx = p.x.square();
+                    let slope = xx.double().add(&xx).mul(d);
+                    let x = slope.square().sub(&p.x.double());
+                    p.y = slope.mul(&p.x.sub(&x)).sub(&p.y);
+                    p.x = x;
+                }
             }
-        } else {
+        } else if use_wide_simd {
             // Fuse 2P + D for P=(x,y), D=(u,v). Put h=u-x, r=v-y and
             // den=h²(2x+u)-r². With a=y/den, b=a*h and c=b*h²,
             // lambda=c-r gives x'=u+4b*lambda and
@@ -647,6 +674,82 @@ fn affine_ladder<C: PastaCurve, E: CurveTableEntry<C>>(
             // Only den needs inversion; h=0 is allowed when D=-P.
             // The curve equations give den=2yr-3x²h, which vanishes when D
             // lies on P's tangent: D=P or D=-2P. The proof above excludes both.
+            let mut offset = 0;
+            while offset < n {
+                let take = (n - offset).min(SIMD_TILE);
+                let mut pxs = [[0u64; 4]; SIMD_TILE];
+                let mut pys = [[0u64; 4]; SIMD_TILE];
+                let mut dxs = [[0u64; 4]; SIMD_TILE];
+                let mut dys = [[0u64; 4]; SIMD_TILE];
+                let mut h_buf = [[0u64; 4]; SIMD_TILE];
+                let mut r_buf = [[0u64; 4]; SIMD_TILE];
+                let mut h2_buf = [[0u64; 4]; SIMD_TILE];
+                let mut den_buf = [[0u64; 4]; SIMD_TILE];
+                for j in 0..take {
+                    let i = offset + j;
+                    let group = entries.group(i);
+                    let d = eisenstein::decoded_point(group, code);
+                    pxs[j] = output[i].x.montgomery_limbs();
+                    pys[j] = output[i].y.montgomery_limbs();
+                    dxs[j] = d.x.montgomery_limbs();
+                    dys[j] = d.y.montgomery_limbs();
+                    // The finish needs the digit x and the original y only.
+                    output[i].x = d.x.into_loose();
+                }
+                crate::field::simd_field::affine_ladder_fused_pass1::<C::Base>(
+                    &pxs[..take],
+                    &pys[..take],
+                    &dxs[..take],
+                    &dys[..take],
+                    &mut h_buf[..take],
+                    &mut r_buf[..take],
+                    &mut h2_buf[..take],
+                    &mut den_buf[..take],
+                );
+                for j in 0..take {
+                    let i = offset + j;
+                    hs[i] = PastaField::from_montgomery_limbs(h_buf[j]);
+                    rs[i] = PastaField::from_montgomery_limbs(r_buf[j]);
+                    h2s[i] = PastaField::from_montgomery_limbs(h2_buf[j]);
+                    denom[i] = PastaField::from_montgomery_limbs(den_buf[j]);
+                }
+                offset += take;
+            }
+            invert_nonzero(denom, prefix);
+            let mut offset = 0;
+            while offset < n {
+                let take = (n - offset).min(SIMD_TILE);
+                let mut xs = [[0u64; 4]; SIMD_TILE];
+                let mut ys = [[0u64; 4]; SIMD_TILE];
+                let mut h_buf = [[0u64; 4]; SIMD_TILE];
+                let mut r_buf = [[0u64; 4]; SIMD_TILE];
+                let mut h2_buf = [[0u64; 4]; SIMD_TILE];
+                let mut inv_buf = [[0u64; 4]; SIMD_TILE];
+                for j in 0..take {
+                    let i = offset + j;
+                    xs[j] = output[i].x.montgomery_limbs();
+                    ys[j] = output[i].y.montgomery_limbs();
+                    h_buf[j] = hs[i].montgomery_limbs();
+                    r_buf[j] = rs[i].montgomery_limbs();
+                    h2_buf[j] = h2s[i].montgomery_limbs();
+                    inv_buf[j] = denom[i].montgomery_limbs();
+                }
+                crate::field::simd_field::affine_ladder_fused_pass2::<C::Base>(
+                    &mut xs[..take],
+                    &mut ys[..take],
+                    &h_buf[..take],
+                    &r_buf[..take],
+                    &h2_buf[..take],
+                    &inv_buf[..take],
+                );
+                for j in 0..take {
+                    let i = offset + j;
+                    output[i].x = PastaField::from_montgomery_limbs(xs[j]);
+                    output[i].y = PastaField::from_montgomery_limbs(ys[j]);
+                }
+                offset += take;
+            }
+        } else {
             for (i, p) in output.iter_mut().enumerate() {
                 let group = entries.group(i);
                 let d = eisenstein::decoded_point(group, code);

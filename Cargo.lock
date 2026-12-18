@@ -3338,6 +3338,7 @@ dependencies = [
  "hex",
  "libc",
  "rand 0.10.2",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -3473,6 +3474,7 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard-legacy",
  "zakura-sensei",
+ "zakura-simd",
  "zcash_spec",
  "zeroize",
  "zip32",
@@ -3520,6 +3522,7 @@ dependencies = [
  "serde_json",
  "static_assertions",
  "subtle",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -3672,7 +3675,9 @@ dependencies = [
  "zakura-jubjub",
  "zakura-note-encryption",
  "zakura-redjubjub",
+ "zakura-simd",
  "zcash_spec",
+ "zeroize",
  "zip32",
 ]
 
@@ -3724,6 +3729,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zakura-simd"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "zakura-sinsemilla"
 version = "7.0.1-rc.3"
 dependencies = [
@@ -3771,6 +3784,7 @@ dependencies = [
  "spin 0.10.1",
  "tempfile",
  "zakura-bento",
+ "zakura-simd",
 ]
 
 [[package]]
