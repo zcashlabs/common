@@ -3672,7 +3672,9 @@ dependencies = [
  "zakura-jubjub",
  "zakura-note-encryption",
  "zakura-redjubjub",
+ "zakura-simd",
  "zcash_spec",
+ "zeroize",
  "zip32",
 ]
 
