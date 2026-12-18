@@ -180,6 +180,18 @@ pub(crate) fn butterfly_pair<M: PrimeModulus, const DIF: bool>(
     }
 }
 
+/// Applies radix-2 DIT (`!DIF`) or DIF (`DIF`) butterflies across slices using
+/// multi-lane SIMD field arithmetic (`zakura_simd`), preserving the loose
+/// `[0, 2p)` invariant.
+#[inline]
+pub(crate) fn butterfly_simd<M: PrimeModulus, const DIF: bool>(
+    left: &mut [PastaField<M>],
+    right: &mut [PastaField<M>],
+    twiddles: &[PastaField<M>],
+) {
+    crate::field::simd_field::butterfly_slice::<M, DIF>(left, right, twiddles);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

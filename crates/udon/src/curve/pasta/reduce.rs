@@ -20,8 +20,10 @@ pub(super) fn sum<C: PastaCurve>(
     // without imposing a normalization inversion on the returned sum.
     while lens[0] > 16 {
         let count = lens[0];
-        #[cfg(all(udon_avx2, not(miri)))]
-        if count / 2 >= VECTOR_LEVEL_PAIRS && vector_level::<C>(&mut points[..count], fields) {
+        if count / 2 >= VECTOR_LEVEL_PAIRS
+            && crate::field::simd_field::has_wide_simd()
+            && vector_level::<C>(&mut points[..count], fields)
+        {
             lens[0] = count.div_ceil(2);
             continue;
         }
@@ -34,24 +36,21 @@ pub(super) fn sum<C: PastaCurve>(
     sum
 }
 
-/// The fewest pairs for which one level in AVX2 vectors is used: one full
-/// chunk of the vector kernel.
-#[cfg(all(udon_avx2, not(miri)))]
-const VECTOR_LEVEL_PAIRS: usize = crate::field::x86_64_avx2::CHORD_LANES;
+/// The fewest pairs for which one level in SIMD vectors is used.
+const VECTOR_LEVEL_PAIRS: usize = crate::field::simd_field::CHORD_MIN_PAIRS;
 
-/// One pair-tree level of a single bucket in AVX2 vectors: `points[i]`
+/// One pair-tree level of a single bucket in SIMD vectors: `points[i]`
 /// becomes `points[2i] + points[2i + 1]`, and an odd last point moves down
 /// behind the sums. Returns `false`, with `points` unchanged, when a pair
 /// shares an x-coordinate; the scalar level handles those.
 ///
 /// `fields` holds one value per pair.
-#[cfg(all(udon_avx2, not(miri)))]
 fn vector_level<C: PastaCurve>(
     points: &mut [AffinePoint<C>],
     fields: &mut [PastaField<C::Base>],
 ) -> bool {
-    use crate::field::x86_64_avx2::{
-        CHORD_LANES, ChordOperands, ChordStorage, chord_inverse_scale, chord_level,
+    use crate::field::simd_field::{
+        CHORD_MAX_LANES, ChordOperands, ChordStorage, chord_inverse_scale, chord_level,
     };
 
     struct Level<'a, C: PastaCurve> {
@@ -90,14 +89,18 @@ fn vector_level<C: PastaCurve>(
             self.fields[pair] = PastaField::from_montgomery_limbs(value);
         }
 
-        // Montgomery's trick across the eight lane products.
-        fn invert(&mut self, lanes: &mut [[u64; 4]; CHORD_LANES]) -> bool {
-            let values = lanes.map(PastaField::<C::Base>::from_montgomery_limbs);
-            let mut prefixes = [PastaField::<C::Base>::ONE; CHORD_LANES];
+        // Montgomery's trick across the active lane products.
+        fn invert(&mut self, lanes: &mut [[u64; 4]]) -> bool {
+            let count = lanes.len();
+            debug_assert!(count <= CHORD_MAX_LANES);
+            let mut values = [PastaField::<C::Base>::ONE; CHORD_MAX_LANES];
+            let mut prefixes = [PastaField::<C::Base>::ONE; CHORD_MAX_LANES];
             let mut product = PastaField::ONE;
-            for (prefix, value) in prefixes.iter_mut().zip(&values) {
-                *prefix = product;
-                product = product.mul(value);
+            for lane in 0..count {
+                let value = PastaField::<C::Base>::from_montgomery_limbs(lanes[lane]);
+                values[lane] = value;
+                prefixes[lane] = product;
+                product = product.mul(&value);
             }
             let Some(mut inverse) = product.invert() else {
                 return false;
@@ -105,7 +108,7 @@ fn vector_level<C: PastaCurve>(
             let scale = const {
                 PastaField::<C::Base>::from_montgomery_limbs(chord_inverse_scale::<C::Base>())
             };
-            for lane in (0..CHORD_LANES).rev() {
+            for lane in (0..count).rev() {
                 lanes[lane] = inverse
                     .mul(&prefixes[lane])
                     .mul(&scale)

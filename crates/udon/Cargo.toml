@@ -12,6 +12,9 @@ repository.workspace = true
 publish = true
 
 [features]
+default = ["std"]
+# Enables runtime CPU feature detection in `zakura-simd`.
+std = ["zakura-simd/std"]
 # Unstable consumer-facing traits and generic arithmetic adapters.
 traits = []
 # Fixed Pasta Poseidon parameters and consumer views, likely to move to a
@@ -39,6 +42,7 @@ portable = []
 
 [dependencies]
 bento.workspace = true
+zakura-simd = { workspace = true }
 
 [build-dependencies]
 cc = { version = "1", optional = true }

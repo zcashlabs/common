@@ -3779,6 +3779,7 @@ dependencies = [
  "spin 0.10.1",
  "tempfile",
  "zakura-bento",
+ "zakura-simd",
 ]
 
 [[package]]
