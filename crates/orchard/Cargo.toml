@@ -27,6 +27,10 @@ maybe-rayon = { version = "0.1.0", default-features = false, optional = true }
 plotters = { version = "0.3.0", optional = true }
 aes = { version = "0.9", optional = true }
 blake2b_simd = { version = "1", default-features = false }
+chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
+chacha20poly1305.workspace = true
+# Clear the stream wrapper's cached keystream as well as ChaCha's core state.
+cipher = { version = "0.5", default-features = false, features = ["zeroize"] }
 corez = { version = "0.1.1", features = ["alloc"], default-features = false }
 fpe = { version = "0.7", features = ["alloc"], default-features = false, optional = true }
 getset = "0.1"

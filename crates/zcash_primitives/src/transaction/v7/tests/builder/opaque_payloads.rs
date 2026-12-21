@@ -892,3 +892,244 @@ fn built_transactions_pay_for_each_payload_chunk() {
         );
     }
 }
+
+#[test]
+fn hybrid_v7_ironwood_transaction_builds_signs_decrypts_and_recovers() {
+    use ::orchard::{
+        builder::opaque_payloads::FillerGenerator,
+        bundle::commitments::opaque_payload_leaf_hash,
+        note_encryption::{
+            CompactAction, DecryptionKind, HybridContext, HybridContribution,
+            try_compact_hybrid_note_decryption, try_compact_hybrid_or_ecdh_note_decryption,
+            try_hybrid_note_decryption, try_hybrid_or_ecdh_note_decryption,
+            try_hybrid_output_recovery, try_hybrid_output_recovery_with_leaf_hash,
+        },
+    };
+    use rand::Rng;
+
+    let vk = VerifyingKey::build(circuit_version());
+    let sender = sender();
+    let bob = Recipient::new(1);
+    let carol = Recipient::new(2);
+    let change_owner = Recipient::new(3);
+    let change_addr = change_owner.fvk.address_at(0u32, Scope::Internal);
+    let change_ivk = PreparedIncomingViewingKey::new(&change_owner.fvk.to_ivk(Scope::Internal));
+
+    let ctx = HybridContext::new(b"ironwood-hybrid-mlkem768-v1".to_vec()).unwrap();
+    let bob_ss = [0x11u8; 32];
+    let change_ss = [0x22u8; 32];
+    let bob_payload = payload(LONG_PAYLOAD_LEN, 0xa1);
+    let carol_payload = payload(LONG_PAYLOAD_LEN, 0xa2);
+    let change_payload = payload(LONG_PAYLOAD_LEN, 0xa3);
+    let bob_memo = MemoBytes::from_bytes(b"hybrid payment to bob").unwrap();
+    let carol_memo = MemoBytes::from_bytes(b"classical payment to carol").unwrap();
+    let change_memo = MemoBytes::from_bytes(b"hybrid change").unwrap();
+
+    // Requested outputs order: plain outputs (bob, carol), then change (change_owner).
+    let filler_calls = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let filler_calls_clone = alloc::sync::Arc::clone(&filler_calls);
+    let filler = FillerGenerator::new(move |rng| {
+        let n = filler_calls_clone.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let mut bytes = vec![0u8; LONG_PAYLOAD_LEN];
+        rng.fill_bytes(&mut bytes);
+        bytes[0] = u8::try_from(n).unwrap();
+        bytes[1] = 0xfe;
+        OpaquePayload::from_bytes(bytes).unwrap()
+    });
+    let output_payloads = OutputPayloads::new(
+        opaque_payload_len(LONG_PAYLOAD_LEN),
+        vec![
+            bob_payload.clone(),
+            carol_payload.clone(),
+            change_payload.clone(),
+        ],
+        FillerPayload::Generator(filler),
+    )
+    .unwrap();
+
+    let mut builder = nu9_builder();
+    builder
+        .enable_ironwood_opaque_payloads::<Infallible>(output_payloads)
+        .unwrap();
+
+    let mut signing_set = TransparentSigningSet::new();
+    let tsk = AccountPrivKey::from_seed(&nu9_network(), &[0u8; 32], AccountId::ZERO).unwrap();
+    let pubkey = signing_set.add_key(
+        tsk.derive_external_secret_key(NonHardenedChildIndex::ZERO)
+            .unwrap(),
+    );
+    let taddr = TransparentAddress::from_pubkey(&pubkey);
+    let coin = TxOut::new(FUNDING, taddr.script().into());
+    builder
+        .add_transparent_p2pkh_input(pubkey, OutPoint::fake(), coin.clone())
+        .unwrap();
+    // 0: hybrid payment to Bob
+    builder
+        .add_ironwood_hybrid_output::<Infallible>(
+            Some(sender.ovk()),
+            bob.address,
+            PAYMENT,
+            bob_memo.clone(),
+            HybridContribution::from_bytes(bob_ss),
+            ctx.clone(),
+        )
+        .unwrap();
+    // 1: non-hybrid payment to Carol (keeps filler payload)
+    builder
+        .add_ironwood_output::<Infallible>(
+            Some(sender.ovk()),
+            carol.address,
+            PAYMENT,
+            carol_memo.clone(),
+        )
+        .unwrap();
+    // 2: hybrid change output
+    builder
+        .add_ironwood_hybrid_change_output::<Infallible>(
+            change_owner.fvk.clone(),
+            Some(sender.ovk()),
+            change_addr,
+            PAYMENT,
+            change_memo.clone(),
+            HybridContribution::from_bytes(change_ss),
+            ctx.clone(),
+        )
+        .unwrap();
+
+    // Verify 500 B ZIP 317 fee accounting (1088 B = 3 extra logical actions per action).
+    let expected_chunks = LONG_PAYLOAD_LEN.div_ceil(zip317::OPAQUE_PAYLOAD_BYTES_PER_ACTION);
+    assert_eq!(expected_chunks, 3);
+    let expected_logical_actions =
+        TRANSPARENT_LOGICAL_ACTIONS + usize::from(PADDED_ACTIONS) * (1 + expected_chunks);
+    let expected_fee = (zip317::MARGINAL_FEE * expected_logical_actions).unwrap();
+    let fee = builder.get_fee(&zip317::FeeRule::standard()).unwrap();
+    assert_eq!(fee, expected_fee);
+
+    let paid = (PAYMENT * 3).unwrap();
+    let rest = ((FUNDING - paid).unwrap() - fee).unwrap();
+    builder.add_transparent_output(&taddr, rest).unwrap();
+
+    let built = builder
+        .mock_build(&signing_set, &[], &[], thread_rng())
+        .unwrap();
+    let tx = assert_full_node_accepts(built.transaction(), &[coin], &vk);
+    let bundle = tx.ironwood_bundle().unwrap();
+    let payloads = bundle.opaque_payloads().unwrap();
+    assert_eq!(payloads.payload_count(), usize::from(PADDED_ACTIONS));
+    assert_eq!(
+        filler_calls.load(core::sync::atomic::Ordering::Relaxed),
+        usize::from(PADDED_ACTIONS) - 3
+    );
+
+    // Output 0: Bob (hybrid)
+    let bob_idx = built.ironwood_meta().output_action_index(0).unwrap();
+    let bob_action = &bundle.actions()[bob_idx];
+    let bob_wire_payload = payloads.payload(bob_idx).unwrap();
+    assert_eq!(bob_wire_payload, bob_payload.as_bytes());
+    let bob_compact = CompactAction::from(bob_action);
+    assert!(try_note_decryption(&IronwoodDomain::for_action(bob_action), &bob.ivk(), bob_action).is_none());
+    let (note, addr, memo) = try_hybrid_note_decryption(
+        &bob.ivk(),
+        bob_action,
+        bob_wire_payload,
+        &HybridContribution::from_bytes(bob_ss),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(addr, bob.address);
+    assert_eq!(note.value().inner(), u64::from(PAYMENT));
+    assert_eq!(&memo[..], bob_memo.as_array());
+    assert_eq!(
+        try_compact_hybrid_note_decryption(
+            &bob.ivk(),
+            &bob_compact,
+            bob_wire_payload,
+            &HybridContribution::from_bytes(bob_ss),
+            &ctx,
+        ),
+        Some((note, bob.address))
+    );
+    assert_eq!(
+        try_hybrid_or_ecdh_note_decryption(
+            &bob.ivk(),
+            bob_action,
+            bob_wire_payload,
+            &HybridContribution::from_bytes(bob_ss),
+            &ctx,
+        )
+        .unwrap()
+        .3,
+        DecryptionKind::Hybrid
+    );
+    assert_eq!(
+        try_compact_hybrid_or_ecdh_note_decryption(
+            &bob.ivk(),
+            &bob_compact,
+            bob_wire_payload,
+            &HybridContribution::from_bytes(bob_ss),
+            &ctx,
+        )
+        .unwrap()
+        .2,
+        DecryptionKind::Hybrid
+    );
+    // Sender recovery with full payload AND with pruned leaf hash only.
+    assert_eq!(
+        try_hybrid_output_recovery(&sender.ovk(), bob_action, bob_wire_payload, &ctx),
+        Some((note, bob.address, memo))
+    );
+    let bob_leaf_hash: [u8; 32] = opaque_payload_leaf_hash(bob_wire_payload)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        try_hybrid_output_recovery_with_leaf_hash(&sender.ovk(), bob_action, &bob_leaf_hash, &ctx),
+        Some((note, bob.address, memo))
+    );
+
+    // Output 1: Carol (non-hybrid, retains filler payload)
+    let carol_idx = built.ironwood_meta().output_action_index(1).unwrap();
+    let carol_action = &bundle.actions()[carol_idx];
+    let carol_wire_payload = payloads.payload(carol_idx).unwrap();
+    assert_eq!(carol_wire_payload, carol_payload.as_bytes());
+    let (cnote, caddr, cmemo, ckind) = try_hybrid_or_ecdh_note_decryption(
+        &carol.ivk(),
+        carol_action,
+        carol_wire_payload,
+        &HybridContribution::from_bytes([0x99; 32]),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(ckind, DecryptionKind::EcdhOnly);
+    assert_eq!(caddr, carol.address);
+    assert_eq!(cnote.value().inner(), u64::from(PAYMENT));
+    assert_eq!(&cmemo[..], carol_memo.as_array());
+
+    // Output 2: Hybrid change output
+    let chg_idx = built.ironwood_meta().output_action_index(2).unwrap();
+    let chg_action = &bundle.actions()[chg_idx];
+    let chg_wire_payload = payloads.payload(chg_idx).unwrap();
+    assert_eq!(chg_wire_payload, change_payload.as_bytes());
+    let (chg_note, chg_addr_out, chg_memo_out) = try_hybrid_note_decryption(
+        &change_ivk,
+        chg_action,
+        chg_wire_payload,
+        &HybridContribution::from_bytes(change_ss),
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(chg_addr_out, change_addr);
+    assert_eq!(chg_note.value().inner(), u64::from(PAYMENT));
+    assert_eq!(&chg_memo_out[..], change_memo.as_array());
+    assert_eq!(
+        try_hybrid_output_recovery(&sender.ovk(), chg_action, chg_wire_payload, &ctx),
+        Some((chg_note, change_addr, chg_memo_out))
+    );
+
+    // Every padding action carries a generator-supplied payload marked 0xfe at byte 1.
+    for idx in 0..usize::from(PADDED_ACTIONS) {
+        if idx != bob_idx && idx != carol_idx && idx != chg_idx {
+            assert_eq!(payloads.payload(idx).unwrap()[1], 0xfe);
+        }
+    }
+}

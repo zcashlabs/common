@@ -1,5 +1,15 @@
 //! In-band secret distribution for Orchard bundles.
 
+pub mod hybrid;
+
+pub use hybrid::{
+    DecryptionKind, HYBRID_CONTRIBUTION_SIZE, HybridContext, HybridContextTooLong,
+    HybridContribution, MAX_HYBRID_CONTEXT_LEN, try_compact_hybrid_note_decryption,
+    try_compact_hybrid_or_ecdh_note_decryption, try_hybrid_note_decryption,
+    try_hybrid_or_ecdh_note_decryption, try_hybrid_output_recovery,
+    try_hybrid_output_recovery_with_leaf_hash,
+};
+
 #[allow(unused_imports)]
 use crate::backend::prelude::*;
 use alloc::vec::Vec;

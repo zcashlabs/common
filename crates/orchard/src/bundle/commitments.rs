@@ -283,11 +283,16 @@ fn hash_ironwood_opaque_payloads(opaque_payloads: &OpaquePayloads) -> Blake2bHas
     h.finalize()
 }
 
-/// `payload_hash`: the digest of one opaque payload.
-pub(crate) fn hash_ironwood_opaque_payload(entry: &[u8]) -> Blake2bHash {
+/// `payload_hash`: the digest of one opaque payload (`ZTxIdIrnPaylLeaf`).
+pub fn opaque_payload_leaf_hash(entry: &[u8]) -> Blake2bHash {
     hasher(ZCASH_IRONWOOD_OPAQUE_PAYLOAD_HASH_PERSONALIZATION)
         .update(entry)
         .finalize()
+}
+
+/// `payload_hash`: the digest of one opaque payload.
+pub(crate) fn hash_ironwood_opaque_payload(entry: &[u8]) -> Blake2bHash {
+    opaque_payload_leaf_hash(entry)
 }
 
 /// Feeds what is written to it to a BLAKE2b state.
